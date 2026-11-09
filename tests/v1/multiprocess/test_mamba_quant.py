@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from lmcache.v1.multiprocess.group_view import MambaSubStateWireLayout
+from lmcache.v1.common.group_view import MambaSubStateWireLayout
 from lmcache.v1.distributed.serde.kvweave.kvweave_serde import (
     MambaChunkSplit,
     KVWeaveCodec,
@@ -628,12 +628,12 @@ def test_mamba_store_ring_bypasses_pre_split_for_direct_encode(
     scaling: str, rh: bool, async_store: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from lmcache.v1.distributed.api import MemoryLayoutDesc
-    from lmcache.v1.multiprocess.group_view import EngineGroupInfo
-    from lmcache.v1.multiprocess.transfer_context.async_engine_driven import (
+    from lmcache.v1.common.group_view import EngineGroupInfo
+    from lmcache.v1.client.transfer_context.async_engine_driven import (
         AsyncEngineDrivenTransferContext,
     )
-    from lmcache.v1.multiprocess.transfer_context.shm import EngineDrivenContextShm
-    from lmcache.v1.multiprocess.transfer_context.worker_transfer import (
+    from lmcache.v1.client.transfer_context.shm import EngineDrivenContextShm
+    from lmcache.v1.client.transfer_context.worker_transfer import (
         EngineDrivenTransferContext,
         GroupTransferPlan,
         _BoundedStoreBatch,
@@ -728,12 +728,12 @@ def test_mamba_store_keeps_split_when_both_states_cannot_go_direct(
     fallback: str, async_store: bool,
 ) -> None:
     from lmcache.v1.distributed.api import MemoryLayoutDesc
-    from lmcache.v1.multiprocess.group_view import EngineGroupInfo
-    from lmcache.v1.multiprocess.transfer_context.async_engine_driven import (
+    from lmcache.v1.common.group_view import EngineGroupInfo
+    from lmcache.v1.client.transfer_context.async_engine_driven import (
         AsyncEngineDrivenTransferContext,
     )
-    from lmcache.v1.multiprocess.transfer_context.shm import EngineDrivenContextShm
-    from lmcache.v1.multiprocess.transfer_context.worker_transfer import (
+    from lmcache.v1.client.transfer_context.shm import EngineDrivenContextShm
+    from lmcache.v1.client.transfer_context.worker_transfer import (
         EngineDrivenTransferContext,
         GroupTransferPlan,
         _BoundedStoreBatch,
@@ -1114,8 +1114,8 @@ def test_resolve_mamba_options_downgrades_rh_for_non_power_of_two_conv_dim():
     defaulting to True (see ``env_vars.md``'s
     ``LMCACHE_MP_KVWEAVE_LINEAR_RH``/``CONV_RH`` note)."""
     # First Party
-    from lmcache.v1.multiprocess.group_view import EngineGroupInfo
-    from lmcache.v1.multiprocess.transfer_context.worker_transfer import (
+    from lmcache.v1.common.group_view import EngineGroupInfo
+    from lmcache.v1.client.transfer_context.kvweave_plan import (
         _resolve_mamba_options_for_group,
     )
 
@@ -1173,8 +1173,8 @@ def test_resolve_mamba_options_keeps_rh_for_power_of_two_shapes():
     the default scaling method.
     """
     # First Party
-    from lmcache.v1.multiprocess.group_view import EngineGroupInfo
-    from lmcache.v1.multiprocess.transfer_context.worker_transfer import (
+    from lmcache.v1.common.group_view import EngineGroupInfo
+    from lmcache.v1.client.transfer_context.kvweave_plan import (
         _resolve_mamba_options_for_group,
     )
 
