@@ -62,6 +62,15 @@ class ShadowL1MemoryManager:
             obj.release()
         return L1Error.SUCCESS
 
+    def is_variable_size(self) -> bool:
+        """Whether this tier can allocate chunks of arbitrary byte size.
+
+        Returns:
+            ``True``: a placeholder is sized from its layout descriptor and
+            holds no local bytes, so there is no uniform-chunk constraint.
+        """
+        return True
+
     def get_memory_usage(self) -> tuple[int, int]:
         """Return ``(0, 0)``: borrowed bytes are not local memory."""
         return 0, 0
