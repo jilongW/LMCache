@@ -55,6 +55,20 @@ message DeviceIpcWrapper {
   bytes descriptor_payload = 1;
 }
 
+// group_view.MambaSubStateWireLayout: real byte layout of one Mamba sub-state.
+message MambaSubStateWireLayout {
+  int64 byte_offset = 1;
+  int64 byte_length = 2;
+  string dtype_str = 3;
+  repeated int64 shape = 4;
+}
+
+// EngineGroupInfo.mamba_real_layout, a fixed ``(conv, ssm)`` pair.
+message MambaRealLayout {
+  MambaSubStateWireLayout conv = 1;
+  MambaSubStateWireLayout ssm = 2;
+}
+
 // EngineGroupInfo mirrors the Python msgspec.Struct field-by-field.
 message EngineGroupInfo {
   int64 engine_group_id = 1;
@@ -65,4 +79,6 @@ message EngineGroupInfo {
   bool recurrent_state = 6;
   int64 tp_replicas = 7;
   int64 dcp_shards = 8;
+  string cache_category = 9;
+  MambaRealLayout mamba_real_layout = 10;
 }
