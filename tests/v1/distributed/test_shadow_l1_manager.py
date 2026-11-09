@@ -201,6 +201,11 @@ def test_a_borrowed_object_reads_into_a_region_and_has_no_local_bytes() -> None:
     assert first.get_size() == PAGE and first.get_shapes() == LAYOUT.shapes
 
 
+def test_memory_manager_is_variable_size() -> None:
+    """A placeholder is sized from its layout and holds no local bytes."""
+    assert ShadowL1MemoryManager().is_variable_size() is True
+
+
 def test_memory_manager_frees_by_ending_the_lease() -> None:
     manager = ShadowL1MemoryManager()
     err, objs = manager.allocate(LAYOUT, 2)
