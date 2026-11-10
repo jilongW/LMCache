@@ -49,13 +49,14 @@ message RegisterKvCacheEngineDrivenContextRequest {
   int64 num_physical_slots = 9;
   repeated GroupLayout group_layouts = 10;
   bool enable_l1_kvweave_quant = 12;
+  bool needs_scratch = 13;
 }
 
 message RegisterKvCacheEngineDrivenContextResponse {
   string shm_name = 1;
   int64 pool_size = 2;
   int64 null_block_id = 3;
-  int64 scratch_offset = 4;
+  string scratch_shm_name = 4;
   int64 scratch_size = 5;
   optional string error = 6;
 }
