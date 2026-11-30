@@ -248,15 +248,15 @@ def model_layer_types() -> list[str]:
 class MambaCodecOptions:
     """Resolved per-substate quantization parameters for Mamba groups.
 
-    ``conv``/``ssm`` scaling and randomized-Hadamard (``rh``) settings are
-    independently configurable; ``asym`` is shared by both sub-states. See
-    ``env_vars.md`` for the full environment variable reference.
+    ``conv``/``ssm`` scaling methods are independently configurable; ``asym``
+    is shared by both sub-states. Mamba states are never rotated (no
+    randomized Hadamard transform): it has no measured benefit on conv/ssm
+    states and the paged direct kernels do not support it. See ``env_vars.md``
+    for the full environment variable reference.
     """
 
     conv_scaling_method: str
-    conv_rh: bool
     ssm_scaling_method: str
-    ssm_rh: bool
     asym: bool
     conv_qbit: int = 4
     ssm_qbit: int = 4
@@ -281,10 +281,10 @@ class MambaCodecOptions:
         ``LMCACHE_MP_KVWEAVE_CONV_SCALING_METHOD`` and
         ``SSM_SCALING_METHOD`` both default to ``per_token``, independently
         of ``LINEAR_*``.
-        ``CONV_RH`` still falls back to ``LINEAR_RH`` while ``SSM_RH`` is
-        independent; both default to ``false`` (RH off), and
         ``LINEAR_ASYM`` defaults to ``false`` (symmetric quantization) --
-        the same configuration ``vllm-start.sh`` ships.
+        the same configuration ``vllm-start.sh`` ships. ``LINEAR_RH`` /
+        ``CONV_RH`` / ``SSM_RH`` no longer exist: a truthy value only logs a
+        warning.
 
         ``LMCACHE_MP_KVWEAVE_CONV_QUANT_ENABLED``/``SSM_QUANT_ENABLED``
         (DEBUG ONLY, default ``true``) independently disable
@@ -292,26 +292,20 @@ class MambaCodecOptions:
         for isolating which sub-state's quantization causes an accuracy
         regression.
 
-        With the default ``conv_scaling_method="per_token"``, RH operates
-        across each Q/K/V segment's last dimension. It remains enabled when
-        those widths are powers of 2, as they are for Qwen3.5-9B.
-
         ``LMCACHE_MP_KVWEAVE_SSM_DIRECT_QUANT`` (default ``true``) gates the
-        CPU ssm encode path, avoiding ``split_mamba_chunk``'s gather. It
-        supports RH; compatible native builds fuse eligible 4/8-bit
-        ``per_token`` rows and ``per_channel`` tiles with either RH setting.
-        Two-plane pages require element-aligned boundaries/substate offsets.
-        Per-tensor RH retains native scratch; per-tensor without RH still
-        requires split for two-plane pages. Older builds keep their gates.
+        CPU ssm encode path, avoiding ``split_mamba_chunk``'s gather.
+        Compatible native builds fuse eligible 4/8-bit ``per_token`` rows
+        and ``per_channel`` tiles. Two-plane pages require element-aligned
+        boundaries/substate offsets; per-tensor still requires split for
+        two-plane pages. Older builds keep their gates.
 
         ``LMCACHE_MP_KVWEAVE_CONV_DIRECT_QUANT`` (default ``true``) similarly
         enables CPU conv Q/K/V direct encode. Compatible builds fuse
-        ``per_channel``/``per_token`` with either RH setting; RH direct
-        supports all scaling methods. For two-plane
-        chunks the conv byte range must fit entirely in plane 0.
+        ``per_channel``/``per_token``. For two-plane chunks the conv byte
+        range must fit entirely in plane 0.
 
         Decode selects direct scatter independently from the payload's
-        scaling/RH metadata, layout and native support, not these encode
+        scaling metadata, layout and native support, not these encode
         switches.
 
         Synchronous and asynchronous SHM store skip pre-split scratch when
@@ -321,11 +315,20 @@ class MambaCodecOptions:
         _env_scaling_method(
             "LMCACHE_MP_KVWEAVE_LINEAR_SCALING_METHOD", "per_channel"
         )
-        linear_rh = _env_flag("LMCACHE_MP_KVWEAVE_LINEAR_RH", False)
+        for removed in (
+            "LMCACHE_MP_KVWEAVE_LINEAR_RH",
+            "LMCACHE_MP_KVWEAVE_CONV_RH",
+            "LMCACHE_MP_KVWEAVE_SSM_RH",
+        ):
+            if _env_flag(removed, False):
+                logger.warning(
+                    "%s has no effect: Mamba conv/ssm states are not rotated "
+                    "(RH was removed for linear attention)",
+                    removed,
+                )
         conv_scaling = _env_scaling_method(
             "LMCACHE_MP_KVWEAVE_CONV_SCALING_METHOD", "per_token"
         )
-        conv_rh = _env_flag("LMCACHE_MP_KVWEAVE_CONV_RH", linear_rh)
         ssm_codec = os.environ.get("LMCACHE_MP_KVWEAVE_SSM_CODEC", "default")
         if ssm_codec not in {"default", "svd"}:
             raise ValueError(f"LMCACHE_MP_KVWEAVE_SSM_CODEC={ssm_codec!r} is not one of ['default', 'svd']")
@@ -338,11 +341,9 @@ class MambaCodecOptions:
         )
         return cls(
             conv_scaling_method=conv_scaling,
-            conv_rh=conv_rh,
             ssm_scaling_method=_env_scaling_method(
                 "LMCACHE_MP_KVWEAVE_SSM_SCALING_METHOD", "per_token"
             ),
-            ssm_rh=_env_flag("LMCACHE_MP_KVWEAVE_SSM_RH", False),
             asym=_env_flag("LMCACHE_MP_KVWEAVE_LINEAR_ASYM", False),
             conv_qbit=int(os.environ.get("LMCACHE_MP_KVWEAVE_CONV_QBIT", "4")),
             ssm_qbit=int(os.environ.get("LMCACHE_MP_KVWEAVE_SSM_QBIT", "4")),
@@ -385,9 +386,7 @@ class KVWeaveRuntimeConfig:
     mamba_options: MambaCodecOptions = field(
         default_factory=lambda: MambaCodecOptions(
             conv_scaling_method="per_token",
-            conv_rh=False,
             ssm_scaling_method="per_token",
-            ssm_rh=False,
             asym=False,
             conv_qbit=4,
             ssm_qbit=4,
@@ -441,7 +440,7 @@ class KVWeaveRuntimeConfig:
                 "qbit": _env_attention_qbit(),
                 "num_kv_heads": text_config["num_key_value_heads"],
                 "head_dim": text_config["head_dim"],
-                "scaling_method": os.environ.get(
+                "scaling_method": _env_scaling_method(
                     "LMCACHE_MP_KVWEAVE_SCALING_METHOD", "per_channel"
                 ),
                 "rh": _env_flag("LMCACHE_MP_KVWEAVE_RH", True),
@@ -584,6 +583,7 @@ class KVWeaveCodecConfig:
     MAGIC_QUANT_FUSED: ClassVar[bytes] = b"KVW6"
     MAMBA_MAGIC: ClassVar[bytes] = b"MQ01"
     MAMBA_QBIT: ClassVar[int] = 4
+    # Retired: Mamba states are never rotated; payloads carrying this bit are rejected on decode.
     MAMBA_FLAG_RH: ClassVar[int] = 1
     MAMBA_FLAG_ASYM: ClassVar[int] = 2
     DEFAULT_BLOCK_SIZE: ClassVar[int] = 64
@@ -653,7 +653,7 @@ class KVWeaveCodecConfig:
             return blocks * middle, 1, head_dim, blocks * middle
         return blocks, middle, head_dim, 1
 
-    def mamba_precond_tensors(
+    def precond_tensors(
         self, size: int
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if size <= 0 or size & (size - 1):

@@ -19,12 +19,11 @@ from __future__ import annotations
 
 # Standard
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, cast
 import re
 
 # Third Party
-import msgspec
 import torch
 
 # First Party
@@ -32,16 +31,12 @@ from lmcache.logging import init_logger
 from lmcache.v1.distributed.api import MemoryLayoutDesc
 from lmcache.v1.distributed.serde.kvweave.kvweave_config import (
     AttentionPlaneLayout,
-    KVWeaveCodecConfig,
     KVWeaveRuntimeConfig,
     MambaCodecOptions,
 )
 from lmcache.v1.distributed.serde.kvweave.kvweave_serde import KVWeaveCodec
 from lmcache.v1.gpu_connector.kv_format.specs.registry import get_spec_class
-from lmcache.v1.multiprocess.group_view import (
-    EngineGroupInfo,
-    MambaSubStateWireLayout,
-)
+from lmcache.v1.multiprocess.group_view import EngineGroupInfo
 
 logger = init_logger(__name__)
 
@@ -230,138 +225,41 @@ def _raw_chunk_byte_size(shape: torch.Size, dtype: torch.dtype) -> int:
     return numel * torch.empty((), dtype=dtype).element_size()
 
 
-def _mamba_rh_transform_length(
-    substate: str,
-    sub_layout: MambaSubStateWireLayout,
-    layers: int,
-    blocks: int,
-    scaling_method: str,
-) -> int:
-    """Compute the RH (randomized Hadamard) transform length for one Mamba
-    sub-state, without needing the real tensor's data.
-
-    Mirrors ``_KVWeaveCodec._quantize_mamba_substate_payload``'s
-    ``max(cpu.numel() // shape[0] // chunks, 1)``: ``cpu.numel() // shape[0]``
-    is ``blocks * prod(sub_layout.shape)`` (one layer's worth of elements),
-    and ``chunks`` comes from the same ``mamba_layout()`` grouping the actual
-    quantization call uses -- computable purely from shape/scaling_method,
-    which is already known at registration time.
-
-    Args:
-        substate: ``"conv"`` or ``"ssm"``.
-        sub_layout: This sub-state's real per-block byte layout.
-        layers: Number of layers in this group.
-        blocks: Number of paged blocks in one chunk.
-        scaling_method: This sub-state's configured scaling method.
-
-    Returns:
-        The transform length ``mamba_precond_tensors()`` would be called
-        with for this sub-state.
-    """
-    numel_per_layer = blocks
-    for dim in sub_layout.shape:
-        numel_per_layer *= int(dim)
-    shape = (layers, blocks, *sub_layout.shape)
-    _, _, _, chunks = KVWeaveCodecConfig.mamba_layout(substate, shape, scaling_method)
-    return chunks if scaling_method == "per_channel" else max(numel_per_layer // chunks, 1)
-
-
-def _resolve_mamba_options_for_group(
+def _validate_mamba_conv_split(
     group_info: EngineGroupInfo,
-    chunk_shape: torch.Size,
-    block_size: int,
     mamba_options: MambaCodecOptions,
-) -> MambaCodecOptions:
-    """Downgrade ``conv_rh``/``ssm_rh`` to ``False`` when this group's real
-    shape can't satisfy RH's power-of-2 transform-length requirement.
+) -> None:
+    """Check that the configured conv Q/K/V split matches the real conv_state.
 
-    ``mamba_precond_tensors()`` hard-``raise``s on a non-power-of-2 length
-    (see ``KVWeaveCodecConfig.mamba_precond_tensors``); with ``rh`` now
-    defaulting to ``True`` (see ``env_vars.md``), a model whose conv/ssm
-    shapes don't happen to produce a power-of-2 transform length would fail
-    every store. Checking here, once at registration time when the real
-    ``mamba_real_layout`` is known, turns that into a safe per-group,
-    per-substate downgrade with a log line instead of a runtime crash.
+    ``conv_state`` is quantized as three independent query/key/value
+    sub-tensors (see kvweave_serde.py's ``_split_conv_qkv``); the split comes
+    from ``MODEL_PATH/MODEL``'s ``config.json``. Checking once at
+    registration time, when the real ``mamba_real_layout`` is known, turns a
+    disagreeing config into a ValueError that the caller logs before sending
+    the group unquantized, instead of a failure in the first store.
 
     Args:
         group_info: The Mamba group being decided (must have
             ``mamba_real_layout`` set by the caller).
-        chunk_shape: This group's raw chunk shape (``[2,L,T,H]`` or ``[L,T,H]``).
-        block_size: This group's tokens-per-block.
-        mamba_options: The environment-resolved options to downgrade from.
+        mamba_options: The environment-resolved options.
 
-    Returns:
-        ``mamba_options``, or a copy with ``conv_rh``/``ssm_rh`` cleared for
-        whichever sub-state(s) fail the power-of-2 check.
+    Raises:
+        ValueError: ``conv_state``'s last dimension is not
+            ``key_dim * 2 + value_dim`` of the configured split.
     """
     assert group_info.mamba_real_layout is not None
-    conv_layout, ssm_layout = group_info.mamba_real_layout
-    tokens = int(chunk_shape[-2])
-    layers = int(chunk_shape[1]) if len(chunk_shape) == 4 else int(chunk_shape[0])
-    blocks = max(tokens // block_size, 1)
-
-    updates: dict[str, bool] = {}
-
-    if mamba_options.conv_rh:
-        # conv_state is quantized as three independent query/key/value
-        # sub-tensors (see kvweave_serde.py's _split_conv_qkv), each with
-        # its own RH transform length -- check all three, since encode_chunk
-        # applies the same conv_rh flag to every sub-tensor and any one of
-        # them failing the power-of-2 check would crash that sub-tensor's
-        # quantize call.
-        split = mamba_options.conv_qkv_split
-        conv_dim = conv_layout.shape[-1]
-        expected_conv_dim = split.key_dim * 2 + split.value_dim
-        if conv_dim != expected_conv_dim:
-            raise ValueError(
-                f"conv_state last dim ({conv_dim}) does not match "
-                f"conv_qkv_split's key_dim*2 + value_dim ({expected_conv_dim}) "
-                f"for group (engine_group_id={group_info.engine_group_id}); "
-                "MODEL_PATH/MODEL's config.json disagrees with the real "
-                "registered conv_state layout"
-            )
-        for sub_name, sub_dim in (
-            ("conv.query", split.key_dim),
-            ("conv.key", split.key_dim),
-            ("conv.value", split.value_dim),
-        ):
-            sub_layout = msgspec.structs.replace(
-                conv_layout, shape=(*conv_layout.shape[:-1], sub_dim)
-            )
-            length = _mamba_rh_transform_length(
-                "conv", sub_layout, layers, blocks, mamba_options.conv_scaling_method
-            )
-            if length <= 0 or length & (length - 1):
-                logger.info(
-                    "Disabling conv RH for group (engine_group_id=%s): %s "
-                    "transform length %d is not a power of 2 "
-                    "(scaling_method=%s, conv_dim=%d)",
-                    group_info.engine_group_id,
-                    sub_name,
-                    length,
-                    mamba_options.conv_scaling_method,
-                    conv_dim,
-                )
-                updates["conv_rh"] = False
-                break
-
-    if mamba_options.ssm_rh:
-        length = _mamba_rh_transform_length(
-            "ssm", ssm_layout, layers, blocks, mamba_options.ssm_scaling_method
+    conv_layout, _ = group_info.mamba_real_layout
+    split = mamba_options.conv_qkv_split
+    conv_dim = conv_layout.shape[-1]
+    expected_conv_dim = split.key_dim * 2 + split.value_dim
+    if conv_dim != expected_conv_dim:
+        raise ValueError(
+            f"conv_state last dim ({conv_dim}) does not match "
+            f"conv_qkv_split's key_dim*2 + value_dim ({expected_conv_dim}) "
+            f"for group (engine_group_id={group_info.engine_group_id}); "
+            "MODEL_PATH/MODEL's config.json disagrees with the real "
+            "registered conv_state layout"
         )
-        if length <= 0 or length & (length - 1):
-            logger.info(
-                "Disabling ssm RH for group (engine_group_id=%s): transform "
-                "length %d is not a power of 2 (scaling_method=%s)",
-                group_info.engine_group_id,
-                length,
-                mamba_options.ssm_scaling_method,
-            )
-            updates["ssm_rh"] = False
-
-    if not updates:
-        return mamba_options
-    return replace(mamba_options, **updates)
 
 
 def _decide_group_quantization(
@@ -477,12 +375,8 @@ def _decide_group_quantization(
             )
             return False, None, None
         try:
-            mamba_options = _resolve_mamba_options_for_group(
-                cast(EngineGroupInfo, group_info),
-                chunk_shape,
-                block_size,
-                kvweave_config.mamba_options,
-            )
+            mamba_options = kvweave_config.mamba_options
+            _validate_mamba_conv_split(cast(EngineGroupInfo, group_info), mamba_options)
             quant_size = KVWeaveCodec.estimate_mamba_serialized_size(
                 raw_layout_desc,
                 mamba_layout,
