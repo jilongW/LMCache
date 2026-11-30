@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Protocol, cast
 import os
+import re
 import threading
 
 # Third Party
@@ -422,6 +423,10 @@ class GroupTransferPlan:
         mamba_options: This group's resolved Mamba conv/ssm quantization
             options, when ``quantized`` is ``True`` and the group's
             ``cache_category`` is ``"mamba"``. ``None`` otherwise.
+        attention_layer_ids: Decoder layer index of each layer of a quantized
+            attention group, in chunk order. Only set when a kvbundle
+            (``LMCACHE_MP_KVWEAVE_PRECOND_PATH``) selects per-layer D&P
+            tables; ``None`` otherwise.
     """
 
     group_info: EngineGroupInfo | None
@@ -434,6 +439,13 @@ class GroupTransferPlan:
     raw_layout_desc: MemoryLayoutDesc | None = None
     quant_layout_desc: MemoryLayoutDesc | None = None
     mamba_options: MambaCodecOptions | None = None
+    attention_layer_ids: tuple[int, ...] | None = None
+
+    def codec_layer_kwargs(self) -> dict[str, tuple[int, ...]]:
+        """Extra codec kwargs: the attention layer ids, only with a kvbundle."""
+        if self.attention_layer_ids is None:
+            return {}
+        return {"attention_layer_ids": self.attention_layer_ids}
 
     def select_kv_caches(
         self, kv_caches: dict[str, torch.Tensor]
@@ -482,6 +494,7 @@ def _paged_encode_into(
             source.dtype,
             source.hidden,
             out,
+            **plan.codec_layer_kwargs(),
         )
 
 
@@ -518,6 +531,7 @@ def _paged_decode_from(
             skip_blocks,
             source.dtype,
             source.hidden,
+            **plan.codec_layer_kwargs(),
         )
 
 
@@ -1256,6 +1270,13 @@ def _build_group_transfer_plans(
                     linear_layer_ordinals(list(group_kv_caches), model_layer_types())
                 ),
             )
+        attention_layer_ids = None
+        if (
+            quantized
+            and mamba_options is None
+            and kvweave_config.attention_codec_kwargs.get("precond_path")
+        ):
+            attention_layer_ids = _attention_layer_ids(group_kv_caches)
         plans.append(
             GroupTransferPlan(
                 group_info=group_info,
@@ -1274,9 +1295,32 @@ def _build_group_transfer_plans(
                 ),
                 quant_layout_desc=quant_layout_desc,
                 mamba_options=mamba_options,
+                attention_layer_ids=attention_layer_ids,
             )
         )
     return plans
+
+
+_DECODER_LAYER_NAME = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
+
+
+def _attention_layer_ids(group_kv_caches: dict[str, torch.Tensor]) -> tuple[int, ...]:
+    """Decoder layer index of every KV tensor of a group, parsed from its layer name.
+
+    kvbundle tables are indexed by decoder layer; a name that does not carry
+    the index (``...layers.<N>...``) cannot be mapped, which is an error
+    rather than a guess.
+    """
+    ids = []
+    for name in group_kv_caches:
+        match = _DECODER_LAYER_NAME.search(name)
+        if match is None:
+            raise ValueError(
+                f"cannot read the decoder layer index from KV layer name {name!r}; "
+                "a kvbundle (LMCACHE_MP_KVWEAVE_PRECOND_PATH) is indexed by decoder layer"
+            )
+        ids.append(int(match.group(1)))
+    return tuple(ids)
 
 
 def _get_kv_device(kv_caches: dict[str, torch.Tensor]) -> torch.device:
@@ -2065,6 +2109,16 @@ class EngineDrivenTransferContext(TransferContext):
             kvweave_config,
             self._kvweave_codec,
         )
+        for plan in self._group_plans:
+            if plan.attention_layer_ids is not None:
+                # Fail registration, not the first store, on layer ids the bundle does not cover.
+                self._kvweave_codec.bundle_tables_for(plan.attention_layer_ids)
+                logger.info(
+                    "KVWeave: kvbundle %s for %d attention layers (ids %s...)",
+                    kvweave_config.attention_codec_kwargs["precond_path"],
+                    len(plan.attention_layer_ids),
+                    plan.attention_layer_ids[:4],
+                )
         self._warmup_kvweave_quant()
         # chunk_shape already carries this group's own hidden_dim_size, so
         # the server can size each group's SHM buffer instead of reusing
@@ -2434,6 +2488,7 @@ class EngineDrivenTransferContext(TransferContext):
                     slot.view(torch.uint8),
                     plan.attention_plane_layout,
                     mamba_splits[index] if mamba_splits is not None else None,
+                    **plan.codec_layer_kwargs(),
                 )
                 written.append(int(length))
             else:
@@ -2444,6 +2499,7 @@ class EngineDrivenTransferContext(TransferContext):
                     plan.mamba_options,
                     raw_chunk,
                     plan.attention_plane_layout,
+                    **plan.codec_layer_kwargs(),
                 )
                 payload_tensor = torch.frombuffer(bytearray(payload), dtype=torch.uint8)
                 slot.view(-1)[: payload_tensor.numel()].copy_(payload_tensor)
@@ -3012,6 +3068,7 @@ class EngineDrivenTransferContext(TransferContext):
                     raw_dtype,
                     encoded_chunk,
                     plan.attention_plane_layout,
+                    **plan.codec_layer_kwargs(),
                 )
                 for encoded_chunk in group_chunks
             ]
@@ -3025,6 +3082,7 @@ class EngineDrivenTransferContext(TransferContext):
                 encoded_chunk,
                 plan.attention_plane_layout,
                 out[index],
+                **plan.codec_layer_kwargs(),
             )
             for index, encoded_chunk in enumerate(group_chunks)
         ]
