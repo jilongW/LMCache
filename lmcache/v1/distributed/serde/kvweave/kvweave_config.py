@@ -7,6 +7,7 @@ from enum import Enum
 from itertools import count
 import json
 import os
+import re
 import threading
 from typing import Any, ClassVar, Optional
 
@@ -51,7 +52,19 @@ _QWEN35_9B_DEFAULTS: dict[str, int] = {
 }
 
 
-def _load_model_text_config() -> dict[str, int]:
+def _model_revision() -> str | None:
+    """Commit SHA of the served model snapshot (``{MODEL_PATH}/{MODEL}`` resolved to ``.../snapshots/<sha>``), if known."""
+    model_path, model = os.environ.get("MODEL_PATH"), os.environ.get("MODEL")
+    if not model_path or not model:
+        return None
+    match = re.search(
+        r"/snapshots/([0-9a-f]{40})(?:/|$)",
+        os.path.realpath(os.path.join(model_path, model)),
+    )
+    return match.group(1) if match else None
+
+
+def _load_model_text_config(required: bool = False) -> dict[str, int]:
     """Resolve KV/Mamba geometry from ``{MODEL_PATH}/{MODEL}/config.json``.
 
     Reads the ``text_config`` section (falling back to the top-level object
@@ -59,18 +72,30 @@ def _load_model_text_config() -> dict[str, int]:
     ``num_key_value_heads``/``head_dim``/``linear_*_head_dim``/
     ``linear_num_*_heads``. Any field missing from the environment, the
     model directory, or the model's config falls back to the Qwen3.5-9B
-    defaults above.
+    defaults above, unless ``required`` (a kvbundle is selected, whose tables
+    only fit the model's real head geometry): then a missing
+    ``MODEL_PATH``/``MODEL`` or an unreadable config is an error.
     """
     result = dict(_QWEN35_9B_DEFAULTS)
     model_path = os.environ.get("MODEL_PATH")
     model = os.environ.get("MODEL")
     if not model_path or not model:
+        if required:
+            raise ValueError(
+                "LMCACHE_MP_KVWEAVE_PRECOND_PATH needs MODEL_PATH and MODEL to read "
+                "the model's head geometry from config.json"
+            )
         return result
     config_path = os.path.join(model_path, model, "config.json")
     try:
         with open(config_path) as f:
             config = json.load(f)
     except (OSError, json.JSONDecodeError) as e:
+        if required:
+            raise ValueError(
+                f"cannot read the model config {config_path} ({e}); a kvbundle "
+                "(LMCACHE_MP_KVWEAVE_PRECOND_PATH) needs the model's head geometry"
+            ) from e
         logger.warning(
             "Failed to read model config at %s (%s); falling back to "
             "Qwen3.5-9B KVWeave defaults",
@@ -392,7 +417,8 @@ class KVWeaveRuntimeConfig:
                 groups to pipeline across.
         """
         enabled = _env_flag("LMCACHE_MP_L1_KVWEAVE_QUANT", False)
-        text_config = _load_model_text_config()
+        precond_path = os.environ.get("LMCACHE_MP_KVWEAVE_PRECOND_PATH") or None
+        text_config = _load_model_text_config(required=enabled and precond_path is not None)
         return cls(
             enabled=enabled,
             linear_quant_enabled=_env_flag(
@@ -421,6 +447,9 @@ class KVWeaveRuntimeConfig:
                 "rh": _env_flag("LMCACHE_MP_KVWEAVE_RH", True),
                 "asym": _env_flag("LMCACHE_MP_KVWEAVE_ASYM", True),
                 "precond": _env_flag("LMCACHE_MP_KVWEAVE_PRECOND", True),
+                "precond_path": precond_path,
+                "model_name": os.environ.get("MODEL") or None,
+                "model_revision": _model_revision(),
                 "device": _env_device(),
                 "kv_fp8_dtype": _env_kv_fp8_dtype(),
                 "num_threads": _env_num_threads(num_groups),
@@ -547,6 +576,8 @@ class KVWeaveCodecConfig:
     precond: bool = False
     num_threads: int = 8
     precond_seed: int = 42
+    # kvbundle file (LMCACHE_MP_KVWEAVE_PRECOND_PATH): calibrated per-layer/head D&P tables for full attention;
+    # unset keeps the seeded random table.
     precond_path: Optional[str] = None
     MAGIC_RAW: ClassVar[bytes] = b"KVW0"
     MAGIC_QUANT: ClassVar[bytes] = b"KVW5"
@@ -582,7 +613,6 @@ class KVWeaveCodecConfig:
     def __post_init__(self) -> None:
         self._pd_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
         self._pd_lock = threading.Lock()
-        self._pd_file: Optional[dict[str, object]] = None
         self.scaling_method = str(self.scaling_method)
 
     @classmethod
@@ -637,18 +667,14 @@ class KVWeaveCodecConfig:
     def get_pd_matrix(
         self, hadamard_size: int
     ) -> tuple[np.ndarray, np.ndarray] | None:
-        """Return cached deterministic or file-backed P/D matrices."""
+        """Return the cached deterministic P/D matrices of one transform size."""
         cached = self._pd_cache.get(hadamard_size)
         if cached is not None:
             return cached
         with self._pd_lock:
             cached = self._pd_cache.get(hadamard_size)
             if cached is None:
-                cached = (
-                    self._load_pd_from_file(hadamard_size)
-                    if self.precond_path
-                    else self._generate_pd(hadamard_size)
-                )
+                cached = self._generate_pd(hadamard_size)
                 self._pd_cache[hadamard_size] = cached
         return cached
 
@@ -657,35 +683,3 @@ class KVWeaveCodecConfig:
         signs = rng.choice([-1.0, 1.0], size=hadamard_size).astype(np.float32)
         perm = rng.permutation(hadamard_size).astype(np.int32)
         return signs, perm
-
-    def _load_pd_from_file(
-        self, hadamard_size: int
-    ) -> tuple[np.ndarray, np.ndarray]:
-        if self._pd_file is None:
-            self._pd_file = self._read_pd_file(self.precond_path)
-        signs_key = f"signs_{hadamard_size}"
-        perm_key = f"perm_{hadamard_size}"
-        if signs_key not in self._pd_file or perm_key not in self._pd_file:
-            raise KeyError(
-                f"preconditioner has no matrices for hadamard_size={hadamard_size}"
-            )
-        signs = np.asarray(self._pd_file[signs_key], dtype=np.float32).reshape(-1)
-        perm = np.asarray(self._pd_file[perm_key], dtype=np.int32).reshape(-1)
-        return signs, perm
-
-    @staticmethod
-    def _read_pd_file(path: str | None) -> dict[str, object]:
-        if path is None:
-            raise ValueError("precond_path is required")
-        if path.endswith(".npz"):
-            with np.load(path) as data:
-                return {key: data[key] for key in data.files}
-        if path.endswith((".pt", ".pth")):
-            import torch
-
-            data = torch.load(path, map_location="cpu")
-            return {
-                key: value.numpy() if hasattr(value, "numpy") else np.asarray(value)
-                for key, value in data.items()
-            }
-        raise ValueError(f"Unsupported precond_path extension: {path!r}")

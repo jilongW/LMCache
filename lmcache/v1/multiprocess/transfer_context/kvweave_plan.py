@@ -21,6 +21,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any, cast
+import re
 
 # Third Party
 import msgspec
@@ -115,6 +116,10 @@ class GroupTransferPlan:
         mamba_options: This group's resolved Mamba conv/ssm quantization
             options, when ``quantized`` is ``True`` and the group's
             ``cache_category`` is ``"mamba"``. ``None`` otherwise.
+        attention_layer_ids: Decoder layer index of each layer of a quantized
+            attention group, in chunk order. Only set when a kvbundle
+            (``LMCACHE_MP_KVWEAVE_PRECOND_PATH``) selects per-layer D&P
+            tables; ``None`` otherwise.
     """
 
     group_info: EngineGroupInfo | None
@@ -127,6 +132,13 @@ class GroupTransferPlan:
     raw_layout_desc: MemoryLayoutDesc | None = None
     quant_layout_desc: MemoryLayoutDesc | None = None
     mamba_options: MambaCodecOptions | None = None
+    attention_layer_ids: tuple[int, ...] | None = None
+
+    def codec_layer_kwargs(self) -> dict[str, tuple[int, ...]]:
+        """Extra codec kwargs: the attention layer ids, only with a kvbundle."""
+        if self.attention_layer_ids is None:
+            return {}
+        return {"attention_layer_ids": self.attention_layer_ids}
 
     def select_kv_caches(
         self, kv_caches: dict[str, torch.Tensor]
@@ -146,6 +158,28 @@ class GroupTransferPlan:
         """
         return select_kv_caches_by_index(kv_caches, self.layer_indices)
 
+
+
+_DECODER_LAYER_NAME = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
+
+
+def attention_layer_ids(layer_names: Sequence[str]) -> tuple[int, ...]:
+    """Decoder layer index of every KV tensor of a group, parsed from its layer name.
+
+    kvbundle tables are indexed by decoder layer; a name that does not carry
+    the index (``...layers.<N>...``) cannot be mapped, which is an error
+    rather than a guess.
+    """
+    ids = []
+    for name in layer_names:
+        match = _DECODER_LAYER_NAME.search(name)
+        if match is None:
+            raise ValueError(
+                f"cannot read the decoder layer index from KV layer name {name!r}; "
+                "a kvbundle (LMCACHE_MP_KVWEAVE_PRECOND_PATH) is indexed by decoder layer"
+            )
+        ids.append(int(match.group(1)))
+    return tuple(ids)
 
 
 def _attention_plane_layout_for_group(
