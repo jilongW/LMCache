@@ -419,7 +419,7 @@ class _KVWeaveCodec:
             transform_size = self._fused_rh_transform_size(
                 tokens, hidden, parsed["head_dim"], parsed["scaling"], True
             )
-            signs, perm = self._config.mamba_precond_tensors(transform_size)
+            signs, perm = self._config.precond_tensors(transform_size)
         self.native.kvweave_dequantize_fused_paged_direct(
             q, parsed["scales"], layer_ptrs, block_ids, block_size,
             block_stride_elems, num_blocks, skip_blocks, dtype, parsed["qbit"],
@@ -582,21 +582,19 @@ class _KVWeaveCodec:
             base_off: int,
             row_stride_bytes: int,
             scaling_method: str,
-            rh: bool,
             qbit: int,
             dest: torch.Tensor | None = None,
         ) -> bytes | int:
             """Quantize one sub-state; returns bytes, or the byte count when ``dest`` is given."""
             shape = (layers, blocks, *tail)
-            header, blocks_num, heads, head_dim, signs, perm = self._mamba_state_params(
-                shape, dtype, substate, scaling_method, rh, mamba_options.asym, qbit
+            header, blocks_num, heads, head_dim = self._mamba_state_params(
+                shape, dtype, substate, scaling_method, mamba_options.asym, qbit
             )
             result = self.native.kvweave_serialize_mamba_state_paged(
                 layer_ptrs, block_ids, num_blocks, page_stride_bytes, base_off,
                 head_dim, row_stride_bytes, int(np.prod(tail[:-1])), dtype, header,
                 qbit, blocks_num, heads, head_dim,
-                rh=rh, asym=mamba_options.asym, scaling_method=scaling_method,
-                signs=signs, perm=perm, out=dest,
+                asym=mamba_options.asym, scaling_method=scaling_method, out=dest,
             )
             return int(result) if dest is not None else bytes(result)
 
@@ -641,7 +639,7 @@ class _KVWeaveCodec:
                     "conv", conv_dtype, (*conv_layout.shape[:-1], width),
                     conv_layout.byte_offset + segment_start * conv_dtype.itemsize,
                     conv_dim * conv_dtype.itemsize,
-                    mamba_options.conv_scaling_method, mamba_options.conv_rh,
+                    mamba_options.conv_scaling_method,
                     mamba_options.conv_qbit, dest[position:],
                 )
                 struct.pack_into(">I", frame, length_pos, written)
@@ -661,7 +659,7 @@ class _KVWeaveCodec:
                 written = state_payload(
                     "ssm", ssm_dtype, tuple(ssm_layout.shape), ssm_layout.byte_offset,
                     int(ssm_layout.shape[-1]) * ssm_dtype.itemsize,
-                    mamba_options.ssm_scaling_method, mamba_options.ssm_rh,
+                    mamba_options.ssm_scaling_method,
                     mamba_options.ssm_qbit, dest[position:],
                 )
             struct.pack_into(">I", frame, length_pos, written + 1)
@@ -675,7 +673,7 @@ class _KVWeaveCodec:
                     "conv", conv_dtype, (*conv_layout.shape[:-1], width),
                     conv_layout.byte_offset + segment_start * conv_dtype.itemsize,
                     conv_dim * conv_dtype.itemsize,
-                    mamba_options.conv_scaling_method, mamba_options.conv_rh,
+                    mamba_options.conv_scaling_method,
                     mamba_options.conv_qbit,
                 )
             )
@@ -693,7 +691,7 @@ class _KVWeaveCodec:
             ssm_flag, ssm_payload = b"\x01", state_payload(
                 "ssm", ssm_dtype, tuple(ssm_layout.shape), ssm_layout.byte_offset,
                 int(ssm_layout.shape[-1]) * ssm_dtype.itemsize,
-                mamba_options.ssm_scaling_method, mamba_options.ssm_rh,
+                mamba_options.ssm_scaling_method,
                 mamba_options.ssm_qbit,
             )
         payload = self.pack_mamba_payloads(
@@ -766,8 +764,7 @@ class _KVWeaveCodec:
                 page_stride_bytes, base_off, int(shape[-1]), row_stride_bytes,
                 int(np.prod(tail[:-1])), skip_blocks, p["output_dtype"], p["qbit"],
                 p["blocks_num"], p["head_num"], p["head_dim"],
-                rh=p["rh"], asym=p["asym"], scaling_method=p["scaling_method"],
-                signs=p["signs"], perm=p["perm"],
+                asym=p["asym"], scaling_method=p["scaling_method"],
             )
 
         segment_start = 0
@@ -824,16 +821,15 @@ class _KVWeaveCodec:
         ``merge_mamba_chunk``'s gather/scatter.
 
         Requires CPU (no XPU native entry point exists yet). Compatible
-        native builds fuse per-token rows and per-channel tiles, with or
-        without RH. Older builds retain their original eligibility.
+        native builds fuse per-token rows and per-channel tiles. Older
+        builds retain their original eligibility.
         Two-plane chunks require element-aligned offsets and boundaries;
-        per_tensor without RH still uses the split path.
+        per_tensor still uses the split path.
         """
         is_two_plane = raw_chunk.dim() == 4 and int(raw_chunk.shape[0]) == 2
         if (
             is_two_plane
             and mamba_options.ssm_scaling_method != "per_channel"
-            and not mamba_options.ssm_rh
             and not (
                 mamba_options.ssm_scaling_method == "per_token"
                 and getattr(self.native, "MAMBA_FUSED_SCALING", False)
@@ -855,8 +851,7 @@ class _KVWeaveCodec:
         ``split_mamba_chunk``'s/``merge_mamba_chunk``'s gather/scatter.
 
         Requires CPU. Compatible native builds fuse per-token Q/K/V rows
-        and per-channel tiles, with or without RH. Older native builds
-        require per_channel without RH. Per-tensor RH retains native scratch.
+        and per-channel tiles. Older native builds require per_channel.
 
         Two-plane chunks are supported too: conv's byte range always fits
         entirely within plane 0 for every known Mamba layout (conv is a
@@ -875,11 +870,6 @@ class _KVWeaveCodec:
                 or (
                     mamba_options.conv_scaling_method == "per_token"
                     and getattr(self.native, "MAMBA_FUSED_SCALING", False)
-                )
-                or (
-                    mamba_options.conv_rh
-                    and mamba_options.conv_scaling_method
-                    in {"per_token", "per_tensor"}
                 )
             )
             and self.device == "cpu"
@@ -1199,7 +1189,7 @@ class _KVWeaveCodec:
             transform_size = self._fused_rh_transform_size(
                 tokens, hidden, self._fused_head_dim(hidden), method, per_head_scales
             )
-            signs, perm = self._config.mamba_precond_tensors(transform_size)
+            signs, perm = self._config.precond_tensors(transform_size)
         return header, rh, asym, signs, perm, extra
 
     def serialize_fused_tensor(
@@ -1316,7 +1306,7 @@ class _KVWeaveCodec:
                 parsed["scaling"],
                 parsed["per_head_scales"],
             )
-            signs, perm = self._config.mamba_precond_tensors(transform_size)
+            signs, perm = self._config.precond_tensors(transform_size)
         native_layers = layers * parsed["head_num"] if parsed["per_head_scales"] else layers
         native_hidden = parsed["head_dim"] if parsed["per_head_scales"] else hidden
         if (
@@ -1500,7 +1490,7 @@ class _KVWeaveCodec:
         size = self._fused_rh_transform_size(
             tokens, hidden, self._head_dim(hidden), method
         )
-        return self._config.mamba_precond_tensors(size)
+        return self._config.precond_tensors(size)
 
     def _head_num(self, hidden: int) -> int:
         return self.num_kv_heads if self.num_kv_heads > 1 and hidden % self.num_kv_heads == 0 else 1
@@ -1551,16 +1541,6 @@ class _KVWeaveCodec:
     @staticmethod
     def _mamba_layout(substate: str, shape: tuple[int, ...], method: str) -> tuple[int, int, int, int]:
         return KVWeaveCodecConfig.mamba_layout(substate, shape, method)
-
-    # One shared config so each transform size's P/D tensors are generated once
-    # and keep a stable data_ptr(): the native precond cache is keyed by the
-    # perm tensor's address, so a fresh config per call (new tensors every time)
-    # missed that cache on every Mamba quantize/dequantize call.
-    _MAMBA_PD_CONFIG = KVWeaveCodecConfig()
-
-    @staticmethod
-    def _mamba_precond_pair(size: int) -> tuple[torch.Tensor, torch.Tensor]:
-        return _KVWeaveCodec._MAMBA_PD_CONFIG.mamba_precond_tensors(size)
 
     @staticmethod
     def split_mamba_chunk(
@@ -1762,23 +1742,13 @@ class _KVWeaveCodec:
 
     @staticmethod
     def _mamba_state_geometry(
-        shape: tuple[int, ...], substate: str, scaling_method: str, rh: bool
-    ) -> tuple[int, int, int, torch.Tensor | None, torch.Tensor | None]:
-        """Native geometry and RH parameters of a dense Mamba sub-state.
-
-        Returns:
-            ``(blocks_num, heads, head_dim, signs, perm)``; ``signs`` and ``perm``
-            are ``None`` unless ``rh``.
-        """
-        blocks_num, heads, head_dim, chunks = _KVWeaveCodec._mamba_layout(
+        shape: tuple[int, ...], substate: str, scaling_method: str
+    ) -> tuple[int, int, int]:
+        """Native geometry ``(blocks_num, heads, head_dim)`` of a dense Mamba sub-state."""
+        blocks_num, heads, head_dim, _ = _KVWeaveCodec._mamba_layout(
             substate, shape, scaling_method
         )
-        signs = perm = None
-        if rh:
-            signs, perm = _KVWeaveCodec._mamba_precond_pair(
-                chunks if scaling_method == "per_channel" else max(int(np.prod(shape)) // shape[0] // chunks, 1)
-            )
-        return blocks_num, heads, head_dim, signs, perm
+        return blocks_num, heads, head_dim
 
     @staticmethod
     def _mamba_state_params(
@@ -1786,10 +1756,9 @@ class _KVWeaveCodec:
         dtype: torch.dtype,
         substate: str,
         scaling_method: str,
-        rh: bool,
         asym: bool,
         qbit: int,
-    ) -> tuple[bytes, int, int, int, torch.Tensor | None, torch.Tensor | None]:
+    ) -> tuple[bytes, int, int, int]:
         """Header and native geometry for quantizing one Mamba sub-state.
 
         Args:
@@ -1797,21 +1766,17 @@ class _KVWeaveCodec:
             dtype: Sub-state dtype.
             substate: ``"conv"`` or ``"ssm"``.
             scaling_method: ``per_tensor`` / ``per_channel`` / ``per_token``.
-            rh: Whether the random Hadamard transform is on.
             asym: Whether asymmetric quantization is on.
             qbit: Quantization bit width.
 
         Returns:
-            ``(header, blocks_num, heads, head_dim, signs, perm)``. ``signs`` and
-            ``perm`` are ``None`` unless ``rh``. Shared by every Mamba encode
-            entry so their payloads cannot drift apart.
+            ``(header, blocks_num, heads, head_dim)``. Shared by every Mamba
+            encode entry so their payloads cannot drift apart.
         """
-        blocks_num, heads, head_dim, signs, perm = _KVWeaveCodec._mamba_state_geometry(
-            shape, substate, scaling_method, rh
+        blocks_num, heads, head_dim = _KVWeaveCodec._mamba_state_geometry(
+            shape, substate, scaling_method
         )
-        flags = (KVWeaveCodecConfig.MAMBA_FLAG_RH if rh else 0) | (
-            KVWeaveCodecConfig.MAMBA_FLAG_ASYM if asym else 0
-        )
+        flags = KVWeaveCodecConfig.MAMBA_FLAG_ASYM if asym else 0
         header = KVWeaveCodecConfig.MAMBA_MAGIC + struct.pack(
             ">BBBBBB" + "i" * len(shape),
             qbit,
@@ -1822,7 +1787,7 @@ class _KVWeaveCodec:
             len(shape),
             *shape,
         )
-        return header, blocks_num, heads, head_dim, signs, perm
+        return header, blocks_num, heads, head_dim
 
     @staticmethod
     def _quantize_mamba_substate_payload(
@@ -1830,7 +1795,6 @@ class _KVWeaveCodec:
         *,
         substate: str,
         scaling_method: str,
-        rh: bool,
         asym: bool,
         qbit: int = KVWeaveCodecConfig.MAMBA_QBIT,
         device: str = "cpu",
@@ -1844,19 +1808,19 @@ class _KVWeaveCodec:
         if scaling_method not in KVWeaveCodecConfig.SCALING_TO_CODE:
             raise ValueError(f"unsupported scaling_method: {scaling_method!r}")
         if tensor.dim() < 2 :
-            raise ValueError("invalid Mamba tensor or RH configuration")
+            raise ValueError("invalid Mamba tensor")
         work = tensor.detach().to("cpu").contiguous()
         shape = tuple(int(dim) for dim in work.shape)
-        header, blocks, heads, head_dim, signs, perm = _KVWeaveCodec._mamba_state_params(
-            shape, work.dtype, substate, scaling_method, rh, asym, qbit
+        header, blocks, heads, head_dim = _KVWeaveCodec._mamba_state_params(
+            shape, work.dtype, substate, scaling_method, asym, qbit
         )
         native = _resolve_native(device)
         payload = bytes(native.kvweave_serialize_chunk_state(
             work.view(-1), header, KVWeaveCodecConfig.next_scale_id(),
             qbit=qbit, blocks_num=blocks,
             block_size=1, head_num=heads, head_dim=head_dim,
-            num_layers=shape[0], rh=rh, asym=asym,
-            scaling_method=scaling_method, signs=signs, perm=perm,
+            num_layers=shape[0], asym=asym,
+            scaling_method=scaling_method,
             **_cpu_thread_kwargs(device, num_threads),
         ))
         raw_bytes = work.numel() * work.element_size()
@@ -1877,7 +1841,6 @@ class _KVWeaveCodec:
         blocks: int,
         *,
         scaling_method: str,
-        rh: bool,
         asym: bool,
         qbit: int,
         num_threads: int = 0,
@@ -1887,15 +1850,13 @@ class _KVWeaveCodec:
         Zero-copy counterpart of :meth:`_quantize_mamba_substate_payload`:
         reads directly from ``raw_chunk``'s ssm byte range instead of first
         gathering a real ssm tensor via :meth:`split_mamba_chunk`. Supports
-        RH and both single-plane and two-plane chunks; compatible native
-        builds support per_channel/per_token with either RH setting.
-        Callers must check
+        both single-plane and two-plane chunks. Callers must check
         :meth:`supports_mamba_ssm_direct` first.
         """
         ssm_dtype = KVWeaveCodecConfig.mamba_dtype(ssm_layout.dtype_str)
         shape = (layers, blocks, *ssm_layout.shape)
-        header, blocks_num, heads, head_dim, signs, perm = _KVWeaveCodec._mamba_state_params(
-            shape, ssm_dtype, "ssm", scaling_method, rh, asym, qbit
+        header, blocks_num, heads, head_dim = _KVWeaveCodec._mamba_state_params(
+            shape, ssm_dtype, "ssm", scaling_method, asym, qbit
         )
         is_two_plane = raw_chunk.dim() == 4 and int(raw_chunk.shape[0]) == 2
         page_bytes = block_size * raw_chunk.shape[-1] * raw_chunk.element_size()
@@ -1910,7 +1871,6 @@ class _KVWeaveCodec:
             qbit=qbit, blocks_num=blocks_num, block_size=1, head_num=heads,
             head_dim=head_dim, asym=asym, scaling_method=scaling_method,
             substate_dtype=ssm_dtype, col_offset=0,
-            rh=rh, signs=signs, perm=perm,
             **_cpu_thread_kwargs("cpu", num_threads),
         ))
         logger.debug(
@@ -1934,7 +1894,7 @@ class _KVWeaveCodec:
         followed by :meth:`merge_mamba_chunk`'s ssm write: scatters directly
         into ``target``'s ssm byte range instead of materializing an
         independent ssm tensor first. Eligible token rows and channel tiles
-        use per-thread scratch, with optional inverse RH.
+        use per-thread scratch.
         ``target`` must be a contiguous opaque
         page tensor (the same shape/dtype :meth:`merge_mamba_chunk` would
         produce). Two-plane scaling support depends on the native capability.
@@ -1977,7 +1937,6 @@ class _KVWeaveCodec:
             head_num=p["head_num"], head_dim=head_dim, asym=p["asym"],
             scaling_method=p["scaling_method"], substate_dtype=p["output_dtype"],
             col_offset=0,
-            rh=p["rh"], signs=p["signs"], perm=p["perm"],
             **_cpu_thread_kwargs("cpu", num_threads),
         )
 
@@ -1991,7 +1950,6 @@ class _KVWeaveCodec:
         blocks: int,
         *,
         scaling_method: str,
-        rh: bool,
         asym: bool,
         qbit: int,
         num_threads: int = 0,
@@ -2010,7 +1968,7 @@ class _KVWeaveCodec:
         ``raw_chunk[0]`` as an ordinary single-plane 3-D tensor with
         ``page_bytes`` halved to one plane's size, reusing the single-plane
         native kernel unchanged). Compatible native builds fuse Q/K/V
-        per_token rows and per_channel tiles, with or without RH. Callers must check
+        per_token rows and per_channel tiles. Callers must check
         :meth:`supports_mamba_conv_direct` first.
         """
         conv_dtype = KVWeaveCodecConfig.mamba_dtype(conv_layout.dtype_str)
@@ -2048,10 +2006,10 @@ class _KVWeaveCodec:
         )
         payloads: list[bytes] = []
         for _name, col_offset, seg_dim in segments:
-            header, blocks_num, heads, head_dim, signs, perm = (
+            header, blocks_num, heads, head_dim = (
                 _KVWeaveCodec._mamba_state_params(
                     (layers, blocks, kernel_hist, seg_dim), conv_dtype, "conv",
-                    scaling_method, rh, asym, qbit,
+                    scaling_method, asym, qbit,
                 )
             )
             payload = bytes(native.kvweave_serialize_mamba_page_substate_direct(
@@ -2060,7 +2018,6 @@ class _KVWeaveCodec:
                 qbit=qbit, blocks_num=blocks_num, block_size=1, head_num=heads,
                 head_dim=head_dim, asym=asym, scaling_method=scaling_method,
                 substate_dtype=conv_dtype, col_offset=col_offset,
-                rh=rh, signs=signs, perm=perm,
                 **_cpu_thread_kwargs("cpu", num_threads),
             ))
             payloads.append(payload)
@@ -2121,7 +2078,6 @@ class _KVWeaveCodec:
                 head_num=p["head_num"], head_dim=head_dim, asym=p["asym"],
                 scaling_method=p["scaling_method"], substate_dtype=p["output_dtype"],
                 col_offset=col_offset,
-                rh=p["rh"], signs=p["signs"], perm=p["perm"],
                 **_cpu_thread_kwargs("cpu", num_threads),
             )
             col_offset += head_dim
@@ -2133,7 +2089,7 @@ class _KVWeaveCodec:
 
         Each ``job`` dict carries the same per-item inputs
         :meth:`_quantize_mamba_substate_payload` takes (``tensor``,
-        ``substate``, ``scaling_method``, ``rh``, ``asym``, ``qbit``).
+        ``substate``, ``scaling_method``, ``asym``, ``qbit``).
         Produces byte-identical payloads to calling
         ``quantize_mamba_substate_4bit(..., device="xpu")`` once per job --
         this only collapses the redundant per-job H2D upload/D2H download
@@ -2144,15 +2100,14 @@ class _KVWeaveCodec:
         native = _resolve_native("xpu")
         works, headers = [], []
         blocks_list, block_sizes, head_nums, head_dims = [], [], [], []
-        num_layers_list, rh_list, asym_list, scaling_list = [], [], [], []
-        signs_list, perm_list = [], []
+        num_layers_list, asym_list, scaling_list = [], [], []
         for job in jobs:
             tensor = job["tensor"]
             work = tensor.detach().to("cpu").contiguous()
             shape = tuple(int(dim) for dim in work.shape)
-            header, blocks, heads, head_dim, signs, perm = _KVWeaveCodec._mamba_state_params(
+            header, blocks, heads, head_dim = _KVWeaveCodec._mamba_state_params(
                 shape, work.dtype, job["substate"], job["scaling_method"],
-                job["rh"], job["asym"], job["qbit"],
+                job["asym"], job["qbit"],
             )
             works.append(work.view(-1))
             headers.append(header)
@@ -2161,15 +2116,12 @@ class _KVWeaveCodec:
             head_nums.append(heads)
             head_dims.append(head_dim)
             num_layers_list.append(shape[0])
-            rh_list.append(job["rh"])
             asym_list.append(job["asym"])
             scaling_list.append(job["scaling_method"])
-            signs_list.append(signs)
-            perm_list.append(perm)
         return list(native.kvweave_serialize_chunk_state_multi(
             works, headers, [0] * len(jobs), [job["qbit"] for job in jobs],
             blocks_list, block_sizes, head_nums, head_dims, num_layers_list,
-            rh_list, asym_list, scaling_list, signs_list, perm_list,
+            [False] * len(jobs), asym_list, scaling_list, [None] * len(jobs), [None] * len(jobs),
         ))
 
     @staticmethod
@@ -2185,7 +2137,7 @@ class _KVWeaveCodec:
             return [
                 _KVWeaveCodec.quantize_mamba_substate_4bit(
                     job["tensor"], substate=job["substate"], scaling_method=job["scaling_method"],
-                    rh=job["rh"], asym=job["asym"], qbit=job["qbit"], device=device,
+                    asym=job["asym"], qbit=job["qbit"], device=device,
                     num_threads=num_threads,
                 )
                 for job in jobs
@@ -2200,7 +2152,7 @@ class _KVWeaveCodec:
                 job = jobs[idx]
                 results[idx] = _KVWeaveCodec.quantize_mamba_substate_4bit(
                     job["tensor"], substate=job["substate"], scaling_method=job["scaling_method"],
-                    rh=job["rh"], asym=job["asym"], qbit=job["qbit"], device=device,
+                    asym=job["asym"], qbit=job["qbit"], device=device,
                     num_threads=num_threads,
                 )
                 continue
@@ -2320,9 +2272,13 @@ class _KVWeaveCodec:
             numel *= dim
         num_layers = shape[0]
         num_blocks = shape[1]
-        rh = bool(flags & KVWeaveCodecConfig.MAMBA_FLAG_RH)
-        blocks, heads, head_dim, signs, perm = _KVWeaveCodec._mamba_state_geometry(
-            shape, substate, scaling, rh
+        if flags & KVWeaveCodecConfig.MAMBA_FLAG_RH:
+            raise ValueError(
+                "Mamba payload was written with the retired RH rotation; "
+                "clear the LMCache cache written by the older version"
+            )
+        blocks, heads, head_dim = _KVWeaveCodec._mamba_state_geometry(
+            shape, substate, scaling
         )
         (scale_size,) = struct.unpack_from(">I", view, offset)
         offset += 4
@@ -2338,12 +2294,9 @@ class _KVWeaveCodec:
             "num_layers": num_layers,
             "num_blocks": num_blocks,
             "h_merged": numel // (num_layers * num_blocks),
-            "rh": bool(flags & KVWeaveCodecConfig.MAMBA_FLAG_RH),
             "asym": bool(flags & KVWeaveCodecConfig.MAMBA_FLAG_ASYM),
             "scaling_method": scaling,
             "output_dtype": output_dtype,
-            "signs": signs,
-            "perm": perm,
             "q_data": q_data,
             "scales": scales,
             "shape": shape,
@@ -2358,10 +2311,9 @@ class _KVWeaveCodec:
             p["q_data"], p["scales"], p["num_layers"], p["num_blocks"], p["h_merged"],
             qbit=p["qbit"], blocks_num=p["blocks_num"],
             block_size=1, head_num=p["head_num"], head_dim=p["head_dim"],
-            rh=p["rh"], asym=p["asym"],
+            asym=p["asym"],
             scaling_method=p["scaling_method"],
             output_dtype=p["output_dtype"],
-            signs=p["signs"], perm=p["perm"],
             **_cpu_thread_kwargs(device, num_threads),
         )
         return restored.reshape(p["shape"])
@@ -2387,12 +2339,12 @@ class _KVWeaveCodec:
             [1] * len(parsed_list),
             [p["head_num"] for p in parsed_list],
             [p["head_dim"] for p in parsed_list],
-            [p["rh"] for p in parsed_list],
+            [False] * len(parsed_list),
             [p["asym"] for p in parsed_list],
             [p["scaling_method"] for p in parsed_list],
             [p["output_dtype"] for p in parsed_list],
-            [p["signs"] for p in parsed_list],
-            [p["perm"] for p in parsed_list],
+            [None] * len(parsed_list),
+            [None] * len(parsed_list),
         )
         return [r.reshape(p["shape"]) for r, p in zip(results, parsed_list)]
 
@@ -2423,8 +2375,8 @@ class _KVWeaveCodec:
                     p["q_data"], p["scales"], p["num_layers"], p["num_blocks"], p["h_merged"],
                     qbit=p["qbit"], blocks_num=p["blocks_num"],
                     block_size=1, head_num=p["head_num"], head_dim=p["head_dim"],
-                    rh=p["rh"], asym=p["asym"], scaling_method=p["scaling_method"],
-                    output_dtype=p["output_dtype"], signs=p["signs"], perm=p["perm"],
+                    asym=p["asym"], scaling_method=p["scaling_method"],
+                    output_dtype=p["output_dtype"],
                 )
                 results[idx] = restored.reshape(p["shape"])
                 continue
@@ -2495,7 +2447,6 @@ class _KVWeaveCodec:
         *,
         substate: str,
         scaling_method: str = "per_tensor",
-        rh: bool = False,
         asym: bool = False,
         qbit: int = KVWeaveCodecConfig.MAMBA_QBIT,
         device: str = "cpu",
@@ -2504,7 +2455,7 @@ class _KVWeaveCodec:
         """Quantize a Mamba sub-state using the verified state layout contract."""
         return _KVWeaveCodec._quantize_mamba_substate_payload(
             tensor, substate=substate, scaling_method=scaling_method,
-            rh=rh, asym=asym, qbit=qbit, device=device, num_threads=num_threads,
+            asym=asym, qbit=qbit, device=device, num_threads=num_threads,
         )
 
     @staticmethod
@@ -2922,14 +2873,14 @@ class _KVWeaveCodec:
                     jobs.append(dict(
                         tensor=sub, substate="conv",
                         scaling_method=mamba_options.conv_scaling_method,
-                        rh=mamba_options.conv_rh, asym=mamba_options.asym,
+                        asym=mamba_options.asym,
                         qbit=mamba_options.conv_qbit,
                     ))
             if ssm_enabled and not ssm_raw_fallback and not ssm_direct and not ssm_svd:
                 jobs.append(dict(
                     tensor=split.ssm, substate="ssm",
                     scaling_method=mamba_options.ssm_scaling_method,
-                    rh=mamba_options.ssm_rh, asym=mamba_options.asym,
+                    asym=mamba_options.asym,
                     qbit=mamba_options.ssm_qbit,
                 ))
 
@@ -2941,7 +2892,6 @@ class _KVWeaveCodec:
                         raw_chunk, conv_layout, mamba_options.conv_qkv_split,
                         tokens_per_block, layers, blocks,
                         scaling_method=mamba_options.conv_scaling_method,
-                        rh=mamba_options.conv_rh,
                         asym=mamba_options.asym, qbit=mamba_options.conv_qbit,
                         num_threads=self.num_threads,
                     )
@@ -2967,7 +2917,6 @@ class _KVWeaveCodec:
                     ssm_payload = b"\x01" + self._quantize_mamba_ssm_direct(
                         raw_chunk, ssm_layout, tokens_per_block, layers, blocks,
                         scaling_method=mamba_options.ssm_scaling_method,
-                        rh=mamba_options.ssm_rh,
                         asym=mamba_options.asym, qbit=mamba_options.ssm_qbit,
                         num_threads=self.num_threads,
                     )
@@ -3083,14 +3032,13 @@ class _KVWeaveCodec:
                 _KVWeaveCodec._read_mamba_substate_payload(ssm_payload[1:])
                 if ssm_quantized else None
             )
-            # Older native builds lack no-RH two-plane per-token support.
+            # Older native builds lack two-plane per-token support.
             ssm_direct = (
                 self.device == "cpu"
                 and ssm_quantized
                 and (
                     not is_two_plane
                     or ssm_parsed["scaling_method"] == "per_channel"
-                    or ssm_parsed["rh"]
                     or (
                         ssm_parsed["scaling_method"] == "per_token"
                         and getattr(self.native, "MAMBA_FUSED_SCALING", False)
@@ -3122,11 +3070,6 @@ class _KVWeaveCodec:
                     or (
                         conv_query_parsed["scaling_method"] == "per_token"
                         and getattr(self.native, "MAMBA_FUSED_SCALING", False)
-                    )
-                    or (
-                        conv_query_parsed["rh"]
-                        and conv_query_parsed["scaling_method"]
-                        in {"per_token", "per_tensor"}
                     )
                 )
                 and has_direct_native

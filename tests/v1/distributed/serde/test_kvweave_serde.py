@@ -310,7 +310,6 @@ def test_runtime_config_resolves_environment(monkeypatch, tmp_path):
     monkeypatch.setenv("LMCACHE_MP_KVWEAVE_LINEAR_MAX_SIZE_RATIO", "1.5")
     monkeypatch.setenv("LMCACHE_MP_KVWEAVE_PRECOND", "1")
     monkeypatch.setenv("LMCACHE_MP_KVWEAVE_CONV_SCALING_METHOD", "per_token")
-    monkeypatch.setenv("LMCACHE_MP_KVWEAVE_CONV_RH", "true")
 
     config = KVWeaveRuntimeConfig.from_env(4)
 
@@ -324,9 +323,7 @@ def test_runtime_config_resolves_environment(monkeypatch, tmp_path):
     assert config.attention_codec_kwargs["precond"]
     assert config.mamba_options == MambaCodecOptions(
         conv_scaling_method="per_token",
-        conv_rh=True,
         ssm_scaling_method="per_token",
-        ssm_rh=False,
         asym=False,
         ssm_qbit=4,
         conv_qkv_split=ConvQKVSplit(key_dim=256, value_dim=256),
@@ -344,9 +341,7 @@ def test_runtime_config_falls_back_to_qwen35_9b_defaults(monkeypatch):
     assert config.attention_codec_kwargs["scaling_method"] == "per_channel"
     assert config.mamba_options.conv_scaling_method == "per_token"
     assert config.mamba_options.ssm_scaling_method == "per_token"
-    # Default Mamba configuration (the one vllm-start.sh ships): RH off, symmetric.
-    assert not config.mamba_options.conv_rh
-    assert not config.mamba_options.ssm_rh
+    # Default Mamba configuration (the one vllm-start.sh ships): symmetric.
     assert not config.mamba_options.asym
     assert config.mamba_options.conv_qkv_split == ConvQKVSplit(
         key_dim=2048, value_dim=4096
@@ -386,6 +381,13 @@ def test_runtime_config_rejects_invalid_attention_qbit(monkeypatch):
     monkeypatch.setenv("LMCACHE_MP_KVWEAVE_QBIT", "16")
 
     with pytest.raises(ValueError, match="LMCACHE_MP_KVWEAVE_QBIT"):
+        KVWeaveRuntimeConfig.from_env(4)
+
+
+def test_runtime_config_rejects_invalid_attention_scaling_method(monkeypatch):
+    monkeypatch.setenv("LMCACHE_MP_KVWEAVE_SCALING_METHOD", "per-channel")
+
+    with pytest.raises(ValueError, match="LMCACHE_MP_KVWEAVE_SCALING_METHOD"):
         KVWeaveRuntimeConfig.from_env(4)
 
 
@@ -598,7 +600,7 @@ def test_estimate_mamba_serialized_size_rejects_mismatched_conv_qkv_split():
     """conv_qkv_split must actually describe the real conv_state layout --
     a silently-accepted mismatch would size the SHM slot for the wrong
     number of query/key/value bytes (see worker_transfer.py's
-    _resolve_mamba_options_for_group, which raises the same way)."""
+    _validate_mamba_conv_split, which raises the same way)."""
     layout = MemoryLayoutDesc([torch.Size([2, 2, 8, 8])], [torch.float32])
     with pytest.raises(ValueError, match="conv_state last dim"):
         _KVWeaveCodec.estimate_mamba_serialized_size(
@@ -636,8 +638,8 @@ def test_estimate_mamba_serialized_size_is_a_real_upper_bound_for_split_conv():
         raw_shape=torch.Size([layers, block_size, hidden_dim]), raw_dtype=conv_dtype,
     )
     options = MambaCodecOptions(
-        conv_scaling_method="per_channel", conv_rh=False,
-        ssm_scaling_method="per_channel", ssm_rh=False,
+        conv_scaling_method="per_channel",
+        ssm_scaling_method="per_channel",
         asym=True, conv_qkv_split=ConvQKVSplit(key_dim=2048, value_dim=2048),
     )
     codec = _KVWeaveCodec()
