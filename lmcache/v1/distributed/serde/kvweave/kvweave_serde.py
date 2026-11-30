@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Optional
+from dataclasses import dataclass, replace
+from typing import Optional, Sequence
 import struct
 import threading
 
@@ -30,6 +30,11 @@ try:
     from kvweave import kvweave_quant_xpu
 except ImportError:  # pragma: no cover
     kvweave_quant_xpu = None
+
+try:
+    from kvweave.kvbundle import Bundle, FusedTables
+except ImportError:  # pragma: no cover
+    Bundle = None
 
 logger = init_logger(__name__)
 
@@ -147,6 +152,71 @@ class _KVWeaveCodec:
         self.fused_direct_dequant = bool(kwargs.get("fused_direct_dequant", True))
         self.paged_direct_encode = bool(kwargs.get("paged_direct_encode", True))
         self.paged_direct_decode = bool(kwargs.get("paged_direct_decode", True))
+        # Calibrated D&P tables (kvbundle) for full attention; None keeps the seeded random table.
+        self._bundle: Bundle | None = None
+        self._bundle_tables: dict[tuple[int, ...], FusedTables] = {}
+        self._bundle_lock = threading.Lock()
+        if config.precond_path:
+            self._load_bundle(kwargs)
+
+    def _load_bundle(self, kwargs: dict[str, object]) -> None:
+        """Load ``precond_path`` (LMCACHE_MP_KVWEAVE_PRECOND_PATH) and check it against the served model."""
+        if Bundle is None:
+            raise RuntimeError("kvweave.kvbundle is unavailable")
+        if not (self.rh and self.precond):
+            raise ValueError("a kvbundle (precond_path) needs rh and precond to be enabled")
+        if self.scaling_method not in ("per_token", "per_channel"):
+            raise ValueError(f"a kvbundle needs per_token or per_channel scaling, got {self.scaling_method!r}")
+        if self.head_dim <= 0 or self.num_kv_heads <= 0:
+            raise ValueError("a kvbundle needs the model's head_dim and num_kv_heads")
+        bundle = Bundle.load(self._config.precond_path)
+        bundle.check_model(
+            head_dim=self.head_dim,
+            num_kv_heads=self.num_kv_heads,
+            model_name=kwargs.get("model_name"),  # type: ignore[arg-type]
+            model_revision=kwargs.get("model_revision"),  # type: ignore[arg-type]
+        )
+        self._bundle = bundle
+
+    def bundle_tables_for(self, layer_ids: Sequence[int]) -> "FusedTables":
+        """The kvbundle tables of fused chunks over the attention layers ``layer_ids`` (built once, then cached).
+
+        Raises:
+            ValueError: Without a bundle, or if a layer id is outside the bundle.
+        """
+        if self._bundle is None:
+            raise ValueError("no kvbundle is configured (LMCACHE_MP_KVWEAVE_PRECOND_PATH)")
+        ids = tuple(int(i) for i in layer_ids)
+        tables = self._bundle_tables.get(ids)
+        if tables is None:
+            with self._bundle_lock:
+                tables = self._bundle_tables.get(ids)
+                if tables is None:
+                    tables = self._bundle.fused_tables(ids, self.num_kv_heads)
+                    if self.device == "xpu":
+                        tables = replace(tables, signs=tables.signs.to("xpu"), perm=tables.perm.to("xpu"))
+                    self._bundle_tables[ids] = tables
+        return tables
+
+    def _bundle_kwargs(
+        self, layer_ids: Sequence[int] | None, layers: int, hidden: int
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, int]]:
+        """``(signs, perm, native kwargs)`` of the bundle tables of a fused chunk of the attention layers ``layer_ids``.
+
+        The tables are built once per layer-id tuple (on the XPU for the XPU codec) and the same tensors are reused by
+        every call.
+        """
+        if self._bundle is None:
+            raise ValueError("the payload was encoded with a kvbundle; set LMCACHE_MP_KVWEAVE_PRECOND_PATH")
+        if layer_ids is None:
+            raise ValueError("a kvbundle needs the decoder layer ids of the chunk's attention layers")
+        ids = tuple(int(i) for i in layer_ids)
+        if len(ids) != layers:
+            raise ValueError(f"{layers} layers in the chunk but {len(ids)} attention layer ids")
+        if self._fused_head_num(hidden) != 2 * self.num_kv_heads or self._fused_head_dim(hidden) != self.head_dim:
+            raise ValueError(f"fused width {hidden} does not match the bundle's {self.num_kv_heads}x{self.head_dim} heads")
+        tables = self.bundle_tables_for(ids)
+        return tables.signs, tables.perm, {"bundle_mode": tables.mode, "bundle_block": tables.block}
 
     def supports_fp8_attention(self) -> bool:
         """Whether this codec can quantize an fp8 KV cache (fused-K/V attention).
@@ -247,6 +317,7 @@ class _KVWeaveCodec:
         dtype: torch.dtype,
         hidden: int,
         out: torch.Tensor,
+        attention_layer_ids: Sequence[int] | None = None,
     ) -> int:
         """Quantize one fused-K/V chunk straight from paged KV into ``out``.
 
@@ -259,6 +330,7 @@ class _KVWeaveCodec:
             dtype: Paged KV dtype.
             hidden: Fused content width (``num_heads * 2 * head_size``).
             out: Contiguous uint8 CPU tensor receiving the payload.
+            attention_layer_ids: Decoder layer index of each layer of the chunk; needed (and only used) with a kvbundle.
 
         Returns:
             Number of payload bytes written to ``out``.
@@ -271,8 +343,8 @@ class _KVWeaveCodec:
             raise ValueError("paged fused encode is not supported for this codec/shape")
         dtype = self._kv_dtype(dtype)
         shape = (int(layer_ptrs.numel()), tokens, hidden)
-        header, rh, asym, signs, perm = self._fused_quant_params(
-            dtype, shape, self.scaling_method, per_head_scales=True
+        header, rh, asym, signs, perm, extra = self._fused_quant_params(
+            dtype, shape, self.scaling_method, per_head_scales=True, attention_layer_ids=attention_layer_ids
         )
         head_num = self._fused_head_num(hidden)
         head_dim = self._fused_head_dim(hidden)
@@ -281,7 +353,7 @@ class _KVWeaveCodec:
                 layer_ptrs, block_ids, block_size, block_stride_elems, num_blocks,
                 dtype, header, self.qbit, head_num, head_dim,
                 rh=rh, asym=asym, signs=signs, perm=perm, out=out,
-                **self._paged_scaling_kwargs(),
+                **self._paged_scaling_kwargs(), **extra,
             )
         )
 
@@ -296,6 +368,7 @@ class _KVWeaveCodec:
         skip_blocks: int,
         dtype: torch.dtype,
         hidden: int,
+        attention_layer_ids: Sequence[int] | None = None,
     ) -> None:
         """Decode a fused-K/V payload straight into paged KV.
 
@@ -309,6 +382,8 @@ class _KVWeaveCodec:
             skip_blocks: Leading blocks of the chunk to leave untouched.
             dtype: Paged KV dtype.
             hidden: Fused content width (``num_heads * 2 * head_size``).
+            attention_layer_ids: Decoder layer index of each layer of the chunk; needed (and only used) for payloads
+                encoded with a kvbundle.
 
         Raises:
             ValueError: If the payload is not decodable in place for this
@@ -337,7 +412,10 @@ class _KVWeaveCodec:
             )
         q = self._payload_tail(payload, parsed["q_offset"], torch.int8)
         signs = perm = None
-        if parsed["precond"]:
+        extra: dict[str, int] = {}
+        if parsed["bundle"]:
+            signs, perm, extra = self._bundle_kwargs(attention_layer_ids, layers, hidden)
+        elif parsed["precond"]:
             transform_size = self._fused_rh_transform_size(
                 tokens, hidden, parsed["head_dim"], parsed["scaling"], True
             )
@@ -347,7 +425,7 @@ class _KVWeaveCodec:
             block_stride_elems, num_blocks, skip_blocks, dtype, parsed["qbit"],
             parsed["head_num"], parsed["head_dim"],
             rh=parsed["rh"], asym=parsed["asym"], signs=signs, perm=perm,
-            **self._paged_scaling_kwargs(),
+            **self._paged_scaling_kwargs(), **extra,
         )
 
     def _paged_scaling_kwargs(self) -> dict[str, str]:
@@ -941,12 +1019,24 @@ class _KVWeaveCodec:
         elements = int(layers) * int(tokens) * int(hidden)
         if not self.quantize:
             return 32 + 2 * elements * dtype.itemsize
+        if self._bundle is not None:
+            return self._estimate_fused_shape((int(layers), int(tokens), 2 * int(hidden)), dtype, method)
         scales = self._scale_count(tokens, hidden, layers, method)
         header = 32 + 4 * len(shape)
         return int((header + 8 + 2 * (4 + scales * 12) + 2 * KVWeaveCodecConfig.quantized_bytes(elements, self.qbit)) * 1.02) + 4096
 
-    def serialize_tensor(self, tensor: torch.Tensor, scaling_method: str | None = None) -> bytes:
-        """Normalize a KV tensor and serialize it as raw or 4-bit data."""
+    def serialize_tensor(
+        self,
+        tensor: torch.Tensor,
+        scaling_method: str | None = None,
+        attention_layer_ids: Sequence[int] | None = None,
+    ) -> bytes:
+        """Normalize a KV tensor and serialize it as raw or 4-bit data.
+
+        With a kvbundle the split K/V planes are re-laid out as fused K|V heads and encoded by
+        :meth:`serialize_fused_tensor` (the bundle tables, and the per-head scales the paper's grouping needs, only
+        exist there); ``attention_layer_ids`` is then required.
+        """
         work = self._kv_view(tensor.detach().to("cpu").contiguous())
         shape = self._normalize(work)
         method = scaling_method or self.scaling_method
@@ -956,6 +1046,12 @@ class _KVWeaveCodec:
             raise ValueError(
                 f"KVWeave attention quantization expects hidden size "
                 f"{self.num_kv_heads * self.head_dim}, got {shape.hidden_dim}"
+            )
+        if self._bundle is not None:
+            return bytes(
+                self.serialize_fused_tensor(
+                    self._split_to_fused(shape.tensor4d), method, attention_layer_ids=attention_layer_ids
+                )
             )
         rh, asym, precond = (False, False, False) if method == "per_tensor" else (self.rh, self.asym, self.precond)
         header = self._quant_header(shape, work.dtype, method, rh, asym, precond)
@@ -980,10 +1076,28 @@ class _KVWeaveCodec:
         )
         return payload
 
-    def deserialize_tensor(self, src: torch.Tensor, dst: torch.Tensor) -> None:
-        """Decode a payload and restore it into the destination KV tensor."""
+    def deserialize_tensor(
+        self,
+        src: torch.Tensor,
+        dst: torch.Tensor,
+        attention_layer_ids: Sequence[int] | None = None,
+    ) -> None:
+        """Decode a payload and restore it into the destination KV tensor.
+
+        A payload written with a kvbundle is a fused-K/V payload (see :meth:`serialize_tensor`); it is decoded
+        through :meth:`deserialize_fused_tensor` and laid back out as split K/V planes.
+        """
         dst = self._kv_view(dst)
         payload = self._payload_u8(src)
+        if bytes(self._payload_buffer(payload)[:4]) == self._config.MAGIC_QUANT_FUSED:
+            layers, tokens, hidden = self._read_fused_header(payload)["shape"]
+            fused = torch.empty((layers, tokens, hidden), dtype=dst.dtype)
+            self.deserialize_fused_tensor(src, fused, attention_layer_ids)
+            restored = self._fused_to_split(fused)
+            if dst.dim() == 3:
+                restored = restored.squeeze(1).permute(1, 0, 2)
+            dst.copy_(restored.to(dtype=dst.dtype, device=dst.device))
+            return
         parsed = self._read_header(payload)
         if parsed["raw"]:
             data = self._payload_tail(payload, parsed["data_offset"], parsed["dtype"])
@@ -1017,28 +1131,56 @@ class _KVWeaveCodec:
             restored = restored.squeeze(1).permute(1, 0, 2)
         dst.copy_(restored.to(dtype=dst.dtype, device=dst.device))
 
+    def _split_to_fused(self, tensor4d: torch.Tensor) -> torch.Tensor:
+        """``[2, L, T, NH*D]`` split K/V planes -> fused ``[L, T, NH*2*D]`` (``[NH, K|V, D]`` per token)."""
+        _, layers, tokens, _ = tensor4d.shape
+        heads, dim = self.num_kv_heads, self.head_dim
+        return (
+            tensor4d.reshape(2, layers, tokens, heads, dim)
+            .permute(1, 2, 3, 0, 4)
+            .reshape(layers, tokens, heads * 2 * dim)
+            .contiguous()
+        )
+
+    def _fused_to_split(self, fused: torch.Tensor) -> torch.Tensor:
+        """Inverse of :meth:`_split_to_fused`."""
+        layers, tokens, _ = fused.shape
+        heads, dim = self.num_kv_heads, self.head_dim
+        return (
+            fused.reshape(layers, tokens, heads, 2, dim)
+            .permute(3, 0, 1, 2, 4)
+            .reshape(2, layers, tokens, heads * dim)
+            .contiguous()
+        )
+
     def _fused_quant_params(
         self,
         dtype: torch.dtype,
         shape: tuple[int, int, int],
         method: str,
         per_head_scales: bool,
-    ) -> tuple[bytes, bool, bool, torch.Tensor | None, torch.Tensor | None]:
+        attention_layer_ids: Sequence[int] | None = None,
+    ) -> tuple[bytes, bool, bool, torch.Tensor | None, torch.Tensor | None, dict[str, int]]:
         """Header and RH/asym/precond parameters for quantizing a fused chunk.
 
         Returns:
-            ``(header, rh, asym, signs, perm)``; ``signs``/``perm`` are ``None``
-            unless preconditioning is on. Shared by every fused encode entry so
-            their payloads cannot drift apart.
+            ``(header, rh, asym, signs, perm, extra)``; ``signs``/``perm`` are ``None``
+            unless preconditioning is on, ``extra`` holds the native kwargs of a kvbundle (empty otherwise; flag
+            bit 16 of the header marks bundle payloads). Shared by every fused encode entry so their payloads
+            cannot drift apart.
         """
-        _, tokens, hidden = shape
+        layers, tokens, hidden = shape
         rh, asym = (False, False) if method == "per_tensor" else (self.rh, self.asym)
         precond = rh and self.precond
+        bundle = precond and self._bundle is not None
+        if bundle and not per_head_scales:
+            raise ValueError("kvbundle tables need the per-head fused K|V attention layout")
         flags = (
             (1 if rh else 0)
             | (2 if asym else 0)
             | (4 if precond else 0)
             | (8 if per_head_scales else 0)
+            | (16 if bundle else 0)
         )
         header = self._config.MAGIC_QUANT_FUSED + struct.pack(
             ">BBBBB" + "i" * len(shape),
@@ -1050,18 +1192,22 @@ class _KVWeaveCodec:
             *shape,
         )
         signs = perm = None
-        if precond:
+        extra: dict[str, int] = {}
+        if bundle:
+            signs, perm, extra = self._bundle_kwargs(attention_layer_ids, layers, hidden)
+        elif precond:
             transform_size = self._fused_rh_transform_size(
                 tokens, hidden, self._fused_head_dim(hidden), method, per_head_scales
             )
             signs, perm = self._config.mamba_precond_tensors(transform_size)
-        return header, rh, asym, signs, perm
+        return header, rh, asym, signs, perm, extra
 
     def serialize_fused_tensor(
         self,
         tensor: torch.Tensor,
         scaling_method: str | None = None,
         out: torch.Tensor | None = None,
+        attention_layer_ids: Sequence[int] | None = None,
     ) -> bytes | int:
         """Serialize a fused-K/V attention chunk (no leading K/V axis).
 
@@ -1081,17 +1227,19 @@ class _KVWeaveCodec:
         head_num = self._fused_head_num(hidden)
         head_dim = self._fused_head_dim(hidden)
         per_head_scales = method != "per_tensor" and head_num > 1
-        header, rh, asym, signs, perm = self._fused_quant_params(
-            work.dtype, shape, method, per_head_scales
+        header, rh, asym, signs, perm, extra = self._fused_quant_params(
+            work.dtype, shape, method, per_head_scales, attention_layer_ids=attention_layer_ids
         )
         blocks_num = max(1, tokens // self.block_size)
         if self.fused_quant_uses_direct(hidden, method):
             result = self.native.kvweave_serialize_fused_chunk_direct(
                 work, header, self.qbit, head_num, head_dim,
                 rh=rh, asym=asym, scaling_method=method,
-                signs=signs, perm=perm, num_threads=self.num_threads, out=out,
+                signs=signs, perm=perm, num_threads=self.num_threads, out=out, **extra,
             )
             return result if out is not None else bytes(result)
+        if extra:
+            raise ValueError("kvbundle tables need the direct fused quantization kernels")
         native_src = work
         native_layers = layers
         if per_head_scales:
@@ -1138,8 +1286,17 @@ class _KVWeaveCodec:
             .contiguous()
         )
 
-    def deserialize_fused_tensor(self, src: torch.Tensor, dst: torch.Tensor) -> None:
-        """Decode a fused-K/V payload and restore it into the destination tensor."""
+    def deserialize_fused_tensor(
+        self,
+        src: torch.Tensor,
+        dst: torch.Tensor,
+        attention_layer_ids: Sequence[int] | None = None,
+    ) -> None:
+        """Decode a fused-K/V payload and restore it into the destination tensor.
+
+        ``attention_layer_ids`` (decoder layer index of each layer of the chunk) is needed, and only used, for payloads
+        encoded with a kvbundle.
+        """
         dst = self._kv_view(dst)
         payload = self._payload_u8(src)
         parsed = self._read_fused_header(payload)
@@ -1148,7 +1305,10 @@ class _KVWeaveCodec:
         q_dtype = torch.int8 if parsed["qbit"] <= 8 else torch.int16
         q = self._payload_tail(payload, parsed["q_offset"], q_dtype)
         signs = perm = None
-        if parsed["precond"]:
+        extra: dict[str, int] = {}
+        if parsed["bundle"]:
+            signs, perm, extra = self._bundle_kwargs(attention_layer_ids, layers, hidden)
+        elif parsed["precond"]:
             transform_size = self._fused_rh_transform_size(
                 tokens,
                 hidden,
@@ -1165,15 +1325,21 @@ class _KVWeaveCodec:
             and parsed["qbit"] <= 8
             and dst.device.type == "cpu"
             and dst.is_contiguous()
-            and self.supports_fused_direct_dequant()
+            # kvbundle tables only exist in the direct kernels (on XPU too, where it is otherwise the slower path)
+            and (
+                self.supports_fused_direct_dequant()
+                or (parsed["bundle"] and hasattr(self.native, "kvweave_dequantize_fused_chunk_direct"))
+            )
         ):
             self.native.kvweave_dequantize_fused_chunk_direct(
                 q, parsed["scales"], dst, layers, tokens, parsed["head_num"],
                 parsed["head_dim"], parsed["qbit"], rh=parsed["rh"],
                 asym=parsed["asym"], scaling_method=parsed["scaling"],
-                signs=signs, perm=perm, num_threads=self.num_threads,
+                signs=signs, perm=perm, num_threads=self.num_threads, **extra,
             )
             return
+        if extra:
+            raise ValueError("kvbundle tables need the direct fused dequantization kernels")
         native_kwargs = dict(
             qbit=parsed["qbit"], blocks_num=blocks_num,
             block_size=self.block_size, head_num=parsed["head_num"],
@@ -1247,6 +1413,7 @@ class _KVWeaveCodec:
             "asym": bool(flags & 2),
             "precond": bool(flags & 4),
             "per_head_scales": bool(flags & 8),
+            "bundle": bool(flags & 16),
             "scaling": method,
             "dtype": self._config.CODE_TO_DTYPE.get(dtype_code, torch.float16),
             "scales": scales,
@@ -2685,6 +2852,7 @@ class _KVWeaveCodec:
         raw_chunk: torch.Tensor,
         attention_plane_layout: AttentionPlaneLayout | None = None,
         mamba_split: MambaChunkSplit | None = None,
+        attention_layer_ids: Sequence[int] | None = None,
     ) -> bytes:
         """Encode one gathered raw chunk into its wire-quantized byte payload.
 
@@ -2809,7 +2977,9 @@ class _KVWeaveCodec:
                 ssm_payload = b"\x00" + self._tensor_bytes(split.ssm)
             return self.pack_mamba_payloads(conv_payload, ssm_payload)
         if attention_plane_layout == AttentionPlaneLayout.FUSED_KV:
-            return self.serialize_fused_tensor(raw_chunk)
+            return self.serialize_fused_tensor(raw_chunk, attention_layer_ids=attention_layer_ids)
+        if attention_layer_ids is not None:
+            return self.serialize_tensor(raw_chunk, attention_layer_ids=attention_layer_ids)
         return self.serialize_tensor(raw_chunk)
 
     def encode_chunk_into(
@@ -2822,6 +2992,7 @@ class _KVWeaveCodec:
         destination: torch.Tensor,
         attention_plane_layout: AttentionPlaneLayout | None = None,
         mamba_split: MambaChunkSplit | None = None,
+        attention_layer_ids: Sequence[int] | None = None,
     ) -> int:
         """Encode a chunk and copy its payload directly into ``destination``.
 
@@ -2837,7 +3008,9 @@ class _KVWeaveCodec:
             self._validate_cache_category_dispatch(
                 cache_category, mamba_layout, attention_plane_layout
             )
-            written = self.serialize_fused_tensor(raw_chunk, out=destination.view(-1))
+            written = self.serialize_fused_tensor(
+                raw_chunk, out=destination.view(-1), attention_layer_ids=attention_layer_ids
+            )
             if isinstance(written, int):
                 return written
             return self._copy_payload_into(written, destination)
@@ -2849,6 +3022,7 @@ class _KVWeaveCodec:
             raw_chunk,
             attention_plane_layout,
             mamba_split,
+            attention_layer_ids,
         )
         return self._copy_payload_into(payload, destination)
 
@@ -2874,6 +3048,7 @@ class _KVWeaveCodec:
         chunk: torch.Tensor,
         attention_plane_layout: AttentionPlaneLayout | None = None,
         out: torch.Tensor | None = None,
+        attention_layer_ids: Sequence[int] | None = None,
     ) -> torch.Tensor:
         """Decode one retrieved wire-quantized byte chunk back to its raw shape.
 
@@ -3031,7 +3206,9 @@ class _KVWeaveCodec:
         if destination.shape != raw_shape or destination.dtype != raw_dtype:
             raise ValueError("out must match raw_shape and raw_dtype")
         if attention_plane_layout == AttentionPlaneLayout.FUSED_KV:
-            self.deserialize_fused_tensor(chunk, destination)
+            self.deserialize_fused_tensor(chunk, destination, attention_layer_ids)
+        elif attention_layer_ids is not None:
+            self.deserialize_tensor(chunk, destination, attention_layer_ids)
         else:
             self.deserialize_tensor(chunk, destination)
         return destination
