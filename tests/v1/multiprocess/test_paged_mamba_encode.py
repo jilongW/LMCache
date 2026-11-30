@@ -79,20 +79,16 @@ def _build_pages() -> tuple[dict[str, torch.Tensor], tuple[MambaSubStateWireLayo
 
 @pytest.mark.parametrize("blocks", [1, 2])
 @pytest.mark.parametrize(
-    ("conv_method", "ssm_method", "ssm_rh"),
-    [
-        *itertools.product(["per_token", "per_channel"], ["per_token", "per_channel"], [False, True]),
-    ],
+    ("conv_method", "ssm_method"),
+    list(itertools.product(["per_token", "per_channel"], ["per_token", "per_channel"])),
 )
 def test_paged_mamba_encode_matches_gather_then_encode(
-    blocks: int, conv_method: str, ssm_method: str, ssm_rh: bool
+    blocks: int, conv_method: str, ssm_method: str
 ) -> None:
     pages, layout = _build_pages()
     options = MambaCodecOptions(
         conv_scaling_method=conv_method,
-        conv_rh=False,
         ssm_scaling_method=ssm_method,
-        ssm_rh=ssm_rh,
         asym=True,
         conv_qkv_split=_SPLIT,
     )
@@ -133,9 +129,7 @@ def test_paged_mamba_is_ineligible_when_a_substate_is_not_quantized() -> None:
     )
     base = MambaCodecOptions(
         conv_scaling_method="per_token",
-        conv_rh=False,
         ssm_scaling_method="per_token",
-        ssm_rh=False,
         asym=True,
         conv_qkv_split=_SPLIT,
     )
@@ -189,9 +183,7 @@ def test_paged_mamba_decode_matches_dense_decode_and_keeps_other_bytes(
     source_pages, layout = _build_pages()
     options = MambaCodecOptions(
         conv_scaling_method=conv_method,
-        conv_rh=False,
         ssm_scaling_method=ssm_method,
-        ssm_rh=False,
         asym=True,
         conv_qkv_split=_SPLIT,
     )

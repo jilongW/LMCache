@@ -246,15 +246,11 @@ def _attention_codec() -> _KVWeaveCodec:
 def _mamba_codec_options() -> MambaCodecOptions:
     """Real Qwen3.5-9B Mamba quantization options (see ``test_mamba_quant.py``'s
     ``test_qwen35_mamba_page_quant_round_trip_is_deterministic``): per-channel
-    scaling, randomized-Hadamard off (8192/128 conv/ssm widths keep RH on in
-    production, but per-channel + RH off is the config validated in tests),
-    asymmetric 4-bit for both sub-states.
+    scaling, asymmetric 4-bit for both sub-states.
     """
     return MambaCodecOptions(
         conv_scaling_method="per_channel",
-        conv_rh=False,
         ssm_scaling_method="per_channel",
-        ssm_rh=False,
         asym=True,
     )
 

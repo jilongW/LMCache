@@ -189,7 +189,7 @@ def run_case(
     signs = perm = None
     if rh and precond:
         size = codec._fused_rh_transform_size(tokens, hidden, head_dim, method, True)
-        signs, perm = codec._config.mamba_precond_tensors(size)
+        signs, perm = codec._config.precond_tensors(size)
 
     reference = codec.serialize_fused_tensor(raw)
     header_len = len(KVWeaveCodecConfig.MAGIC_QUANT_FUSED) + 5 + 4 * raw.dim()

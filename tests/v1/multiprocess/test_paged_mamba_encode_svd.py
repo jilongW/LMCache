@@ -78,9 +78,7 @@ def _build_pages(ssm_dtype: torch.dtype):
 def _options() -> MambaCodecOptions:
     return MambaCodecOptions(
         conv_scaling_method="per_token",
-        conv_rh=False,
         ssm_scaling_method="per_token",
-        ssm_rh=False,
         asym=False,
         conv_qkv_split=_SPLIT,
         ssm_codec="svd",
