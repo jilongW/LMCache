@@ -747,9 +747,7 @@ def _mamba_setup(monkeypatch, supports: bool = True):
     (state,) = context._group_states
     options = MambaCodecOptions(
         conv_scaling_method="per_token",
-        conv_rh=False,
         ssm_scaling_method="per_token",
-        ssm_rh=False,
         asym=False,
     )
     state.plan = dataclasses.replace(

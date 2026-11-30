@@ -1377,7 +1377,7 @@ class EngineDrivenTransferContext(TransferContext):
         if group_kind(plan) is GroupKind.MAMBA and plan.mamba_options is not None:
             o = plan.mamba_options
             conv = (
-                f"q{o.conv_qbit} {o.conv_scaling_method} rh={int(o.conv_rh)} "
+                f"q{o.conv_qbit} {o.conv_scaling_method} "
                 f"asym={int(o.asym)}"
                 if o.conv_quant_enabled
                 else "raw"
@@ -1392,7 +1392,7 @@ class EngineDrivenTransferContext(TransferContext):
                 )
             else:
                 ssm = (
-                    f"q{o.ssm_qbit} {o.ssm_scaling_method} rh={int(o.ssm_rh)} "
+                    f"q{o.ssm_qbit} {o.ssm_scaling_method} "
                     f"asym={int(o.asym)}"
                 )
             return f"conv=[{conv}] ssm=[{ssm}]"

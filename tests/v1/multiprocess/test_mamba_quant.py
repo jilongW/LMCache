@@ -9,8 +9,10 @@ import pytest
 import torch
 
 from lmcache.v1.common.group_view import MambaSubStateWireLayout
+from lmcache.v1.distributed.serde.kvweave import kvweave_config
 from lmcache.v1.distributed.serde.kvweave.kvweave_config import (
     ConvQKVSplit,
+    KVWeaveCodecConfig,
     MambaCodecOptions,
 )
 from lmcache.v1.distributed.serde.kvweave.kvweave_serde import (
@@ -42,8 +44,8 @@ def test_mamba_cpu_threads_reach_all_native_calls(direct, monkeypatch):
     raw, layouts, block_size, qkv = _two_plane_direct_case("aligned")
     codec = KVWeaveCodec({"num_threads": 2})
     options = MambaCodecOptions(
-        conv_scaling_method="per_channel", conv_rh=False,
-        ssm_scaling_method="per_channel", ssm_rh=False, asym=True,
+        conv_scaling_method="per_channel",
+        ssm_scaling_method="per_channel", asym=True,
         conv_qkv_split=qkv,
         conv_direct_quant_enabled=direct, ssm_direct_quant_enabled=direct,
     )
@@ -173,9 +175,7 @@ def test_qwen35_mamba_page_quant_round_trip_is_deterministic():
     codec = _KVWeaveCodec()
     options = MambaCodecOptions(
         conv_scaling_method="per_channel",
-        conv_rh=False,
         ssm_scaling_method="per_channel",
-        ssm_rh=False,
         asym=True,
     )
 
@@ -230,9 +230,7 @@ def test_conv_qkv_split_respects_non_default_key_value_dims():
     codec = _KVWeaveCodec()
     options = MambaCodecOptions(
         conv_scaling_method="per_channel",
-        conv_rh=False,
         ssm_scaling_method="per_channel",
-        ssm_rh=False,
         asym=True,
         conv_qkv_split=ConvQKVSplit(key_dim=2048, value_dim=2048),
     )
@@ -247,7 +245,7 @@ def test_conv_qkv_split_respects_non_default_key_value_dims():
 
     assert torch.isfinite(decoded.conv).all()
     conv_mean_abs_err = torch.mean(torch.abs(decoded.conv - original.conv))
-    # per_channel+rh=False on real Qwen3.5-0.8B conv_state measures ~0.005
+    # per_channel on real Qwen3.5-0.8B conv_state measures ~0.005
     # mean abs error; generous margin for this random tensor's own scale.
     assert conv_mean_abs_err < 0.5
 
@@ -268,9 +266,7 @@ def test_encode_chunk_rejects_mismatched_conv_qkv_split():
     raw = torch.randn(1, block_size, (conv_bytes + ssm_bytes) // (block_size * 4))
     options = MambaCodecOptions(
         conv_scaling_method="per_channel",
-        conv_rh=False,
         ssm_scaling_method="per_channel",
-        ssm_rh=False,
         asym=True,
         # 6144's real split is key_dim=2048, value_dim=2048; this implies 8192.
         conv_qkv_split=ConvQKVSplit(key_dim=2048, value_dim=4096),
@@ -444,8 +440,8 @@ def test_two_plane_direct_matches_split_path(
     raw, layouts, block_size, qkv = _two_plane_direct_case(case)
     codec = KVWeaveCodec()
     options = MambaCodecOptions(
-        conv_scaling_method="per_channel", conv_rh=False,
-        ssm_scaling_method="per_channel", ssm_rh=False, asym=asym,
+        conv_scaling_method="per_channel",
+        ssm_scaling_method="per_channel", asym=asym,
         conv_qkv_split=qkv,
     )
     assert codec.supports_mamba_conv_direct(options, raw)
@@ -490,134 +486,6 @@ def test_two_plane_direct_matches_split_path(
                            expected.conv.view(torch.uint8))
         assert torch.equal(actual.ssm.view(torch.uint8),
                            expected.ssm.view(torch.uint8))
-
-
-@pytest.mark.parametrize("conv_scaling", ["per_channel", "per_token", "per_tensor"])
-@pytest.mark.parametrize("ssm_scaling", ["per_channel", "per_token", "per_tensor"])
-def test_mamba_rh_direct_matches_split_path(
-    conv_scaling: str,
-    ssm_scaling: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """RH direct paths match split encoding for every supported scaling mode."""
-    torch.manual_seed(37)
-    layers, blocks, block_size = 2, 2, 4
-    conv_shape, ssm_shape = (4, 16), (2, 4, 8)
-    conv_dtype, ssm_dtype = torch.float16, torch.float32
-    conv_bytes = torch.Size(conv_shape).numel() * conv_dtype.itemsize
-    ssm_bytes = torch.Size(ssm_shape).numel() * ssm_dtype.itemsize
-    hidden = (conv_bytes + ssm_bytes) // (block_size * conv_dtype.itemsize)
-    layouts = (
-        MambaSubStateWireLayout(0, conv_bytes, str(conv_dtype), conv_shape),
-        MambaSubStateWireLayout(
-            conv_bytes, ssm_bytes, str(ssm_dtype), ssm_shape
-        ),
-    )
-    split = MambaChunkSplit(
-        torch.randn(layers, blocks, *conv_shape, dtype=conv_dtype),
-        torch.randn(layers, blocks, *ssm_shape, dtype=ssm_dtype),
-    )
-    raw = KVWeaveCodec.merge_mamba_chunk(
-        split, layouts, block_size, hidden,
-        raw_shape=torch.Size((layers, blocks * block_size, hidden)),
-        raw_dtype=conv_dtype,
-    )
-    codec = KVWeaveCodec()
-    options = MambaCodecOptions(
-        conv_scaling_method=conv_scaling,
-        conv_rh=True,
-        ssm_scaling_method=ssm_scaling,
-        ssm_rh=True,
-        asym=True,
-        conv_qkv_split=ConvQKVSplit(key_dim=4, value_dim=8),
-    )
-    assert codec.supports_mamba_conv_direct(options, raw)
-    assert codec.supports_mamba_ssm_direct(options, raw)
-
-    split_payload = codec.encode_chunk(
-        "mamba", layouts, block_size,
-        replace(options, conv_direct_quant_enabled=False,
-                ssm_direct_quant_enabled=False),
-        raw,
-    )
-    reference = codec.decode_chunk(
-        "mamba", layouts, block_size, raw.shape, raw.dtype,
-        torch.frombuffer(bytearray(split_payload), dtype=torch.uint8),
-    )
-
-    def unexpected_split(*args: object, **kwargs: object) -> None:
-        pytest.fail(
-            "RH direct substates must bypass Python split/merge "
-            f"(positional={len(args)}, keyword={tuple(kwargs)})"
-        )
-
-    with monkeypatch.context() as patch:
-        patch.setattr(KVWeaveCodec, "split_mamba_chunk", unexpected_split)
-        patch.setattr(KVWeaveCodec, "merge_mamba_chunk", unexpected_split)
-        payload = codec.encode_chunk("mamba", layouts, block_size, options, raw)
-        restored = codec.decode_chunk(
-            "mamba", layouts, block_size, raw.shape, raw.dtype,
-            torch.frombuffer(bytearray(payload), dtype=torch.uint8),
-        )
-
-    actual = KVWeaveCodec.split_mamba_chunk(restored, layouts, block_size)
-    expected = KVWeaveCodec.split_mamba_chunk(reference, layouts, block_size)
-    assert torch.equal(actual.conv.view(torch.uint8), expected.conv.view(torch.uint8))
-    assert torch.equal(actual.ssm.view(torch.uint8), expected.ssm.view(torch.uint8))
-
-
-def test_mamba_two_plane_rh_direct_matches_split_path(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Default RH + per_token direct paths cover production two-plane shapes."""
-    raw, layouts, block_size, qkv = _two_plane_direct_case("qwen35")
-    codec = KVWeaveCodec()
-    options = MambaCodecOptions(
-        conv_scaling_method="per_token",
-        conv_rh=True,
-        ssm_scaling_method="per_token",
-        ssm_rh=True,
-        asym=True,
-        conv_qkv_split=qkv,
-    )
-    assert codec.supports_mamba_conv_direct(options, raw)
-    assert codec.supports_mamba_ssm_direct(options, raw)
-    split_options = replace(
-        options,
-        conv_direct_quant_enabled=False,
-        ssm_direct_quant_enabled=False,
-    )
-    split_payload = codec.encode_chunk(
-        "mamba", layouts, block_size, split_options, raw
-    )
-    with monkeypatch.context() as patch:
-        patch.delattr(
-            codec.native, "kvweave_dequantize_mamba_page_substate_direct"
-        )
-        reference = codec.decode_chunk(
-            "mamba", layouts, block_size, raw.shape, raw.dtype,
-            torch.frombuffer(bytearray(split_payload), dtype=torch.uint8),
-        )
-
-    def unexpected_split(*args: object, **kwargs: object) -> None:
-        pytest.fail(
-            "two-plane RH direct substates must bypass Python split/merge "
-            f"(positional={len(args)}, keyword={tuple(kwargs)})"
-        )
-
-    with monkeypatch.context() as patch:
-        patch.setattr(KVWeaveCodec, "split_mamba_chunk", unexpected_split)
-        patch.setattr(KVWeaveCodec, "merge_mamba_chunk", unexpected_split)
-        payload = codec.encode_chunk("mamba", layouts, block_size, options, raw)
-        restored = codec.decode_chunk(
-            "mamba", layouts, block_size, raw.shape, raw.dtype,
-            torch.frombuffer(bytearray(payload), dtype=torch.uint8),
-        )
-
-    actual = KVWeaveCodec.split_mamba_chunk(restored, layouts, block_size)
-    expected = KVWeaveCodec.split_mamba_chunk(reference, layouts, block_size)
-    assert torch.equal(actual.conv.view(torch.uint8), expected.conv.view(torch.uint8))
-    assert torch.equal(actual.ssm.view(torch.uint8), expected.ssm.view(torch.uint8))
 
 
 def _staged_mamba_worker(context_cls_name: str, raw, layouts, block_size, options):
@@ -691,18 +559,16 @@ def _encode_through_worker(worker, raw, payload_len: int) -> torch.Tensor:
 
 
 @pytest.mark.parametrize("context_cls", ["sync", "async"])
-@pytest.mark.parametrize("scaling,rh", [
-    ("per_channel", False), ("per_token", False), ("per_token", True)
-])
+@pytest.mark.parametrize("scaling", ["per_channel", "per_token"])
 def test_mamba_store_encodes_direct_without_a_pre_split(
-    scaling: str, rh: bool, context_cls: str, monkeypatch: pytest.MonkeyPatch
+    scaling: str, context_cls: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """When conv and ssm can both be quantized in place, the store must not build
     the Python split of the page, and must still produce a correct payload."""
     raw, layouts, block_size, qkv = _two_plane_direct_case("qwen35")
     options = MambaCodecOptions(
-        conv_scaling_method=scaling, conv_rh=rh,
-        ssm_scaling_method=scaling, ssm_rh=rh,
+        conv_scaling_method=scaling,
+        ssm_scaling_method=scaling,
         asym=True, conv_qkv_split=qkv,
     )
     reference = KVWeaveCodec().encode_chunk(
@@ -758,8 +624,8 @@ def test_mamba_store_falls_back_to_a_split_and_stays_correct(
     case = "conv_straddling" if fallback == "layout" else "aligned"
     raw, layouts, block_size, qkv = _two_plane_direct_case(case)
     options = MambaCodecOptions(
-        conv_scaling_method="per_channel", conv_rh=False,
-        ssm_scaling_method="per_channel", ssm_rh=False, asym=True,
+        conv_scaling_method="per_channel",
+        ssm_scaling_method="per_channel", asym=True,
         conv_qkv_split=qkv,
     )
     if fallback == "disabled":
@@ -801,8 +667,8 @@ def test_two_plane_ssm_scaling_routes(
     raw, layouts, block_size, qkv = _two_plane_direct_case(case)
     codec = KVWeaveCodec()
     options = MambaCodecOptions(
-        conv_scaling_method="per_channel", conv_rh=False,
-        ssm_scaling_method=scaling, ssm_rh=False, asym=True,
+        conv_scaling_method="per_channel",
+        ssm_scaling_method=scaling, asym=True,
         conv_quant_enabled=conv_enabled, conv_qkv_split=qkv,
     )
     assert codec.supports_mamba_ssm_direct(options, raw) == (
@@ -854,25 +720,24 @@ def test_two_plane_ssm_scaling_routes(
 
 @pytest.mark.parametrize("planes", [1, 2])
 @pytest.mark.parametrize("scaling", ["per_channel", "per_token", "per_tensor"])
-@pytest.mark.parametrize("rh", [False, True])
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("fused_scaling", [False, True])
 def test_mamba_ssm_direct_support_matrix(
-    planes: int, scaling: str, rh: bool, enabled: bool,
+    planes: int, scaling: str, enabled: bool,
     fused_scaling: bool, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Keep single-plane scaling support and the RH/feature gates intact."""
+    """Keep single-plane scaling support and the feature gates intact."""
     raw = torch.empty((2, 3, 4, 8) if planes == 2 else (3, 4, 8))
     options = MambaCodecOptions(
-        conv_scaling_method="per_channel", conv_rh=False,
-        ssm_scaling_method=scaling, ssm_rh=rh, asym=True,
+        conv_scaling_method="per_channel",
+        ssm_scaling_method=scaling, asym=True,
         ssm_direct_quant_enabled=enabled,
     )
     codec = KVWeaveCodec()
     monkeypatch.setattr(codec.native, "MAMBA_FUSED_SCALING", fused_scaling)
     assert codec.supports_mamba_ssm_direct(options, raw) == (
         enabled and (
-            planes == 1 or scaling == "per_channel" or rh
+            planes == 1 or scaling == "per_channel"
             or (fused_scaling and scaling == "per_token")
         )
     )
@@ -885,8 +750,8 @@ def test_two_plane_conv_straddling_falls_back(
     raw, layouts, block_size, qkv = _two_plane_direct_case("conv_straddling")
     codec = KVWeaveCodec()
     options = MambaCodecOptions(
-        conv_scaling_method="per_channel", conv_rh=False,
-        ssm_scaling_method="per_channel", ssm_rh=False, asym=True,
+        conv_scaling_method="per_channel",
+        ssm_scaling_method="per_channel", asym=True,
         conv_qkv_split=qkv,
     )
     serialize = codec.native.kvweave_serialize_mamba_page_substate_direct
@@ -974,18 +839,15 @@ def test_native_substate_quant_round_trip(substate: str):
 
 
 @pytest.mark.parametrize("substate", ["conv", "ssm"])
-@pytest.mark.parametrize("asym,rh", [(True, False), (False, True), (True, True)])
-def test_sensitive_quantization_round_trip(
-    substate: str, asym: bool, rh: bool
-):
-    """Asymmetry and RH round-trip for both Mamba substates."""
+@pytest.mark.parametrize("asym", [False, True])
+def test_sensitive_quantization_round_trip(substate: str, asym: bool):
+    """Asymmetry round-trip for both Mamba substates."""
     tensor = torch.randn(2, 4, 4, 8, 16, dtype=torch.float32)
-    scaling_method = "per_token" if substate == "conv" and rh else "per_channel"
+    scaling_method = "per_token" if substate == "conv" and not asym else "per_channel"
     payload = _KVWeaveCodec.quantize_mamba_substate_4bit(
         tensor,
         substate=substate,
         scaling_method=scaling_method,
-        rh=rh,
         asym=asym,
     )
 
@@ -1010,7 +872,6 @@ def test_asymmetric_quantization_preserves_requested_scaling_method(
         substate=substate,
         scaling_method=scaling_method,
         asym=True,
-        rh=False,
     )
     assert payload[:4] == b"MQ01"
     assert payload[7] == {"per_tensor": 0, "per_token": 1, "per_channel": 2}[scaling_method]
@@ -1047,16 +908,15 @@ def test_xpu_native_substate_quant_round_trip(substate: str):
 
 @requires_xpu
 @pytest.mark.parametrize("substate", ["conv", "ssm"])
-@pytest.mark.parametrize("asym,rh", [(True, False), (False, True), (True, True)])
-def test_xpu_sensitive_quantization_round_trip(substate: str, asym: bool, rh: bool):
+@pytest.mark.parametrize("asym", [False, True])
+def test_xpu_sensitive_quantization_round_trip(substate: str, asym: bool):
     """device='xpu' mirror of test_sensitive_quantization_round_trip."""
     tensor = torch.randn(2, 4, 4, 8, 16, dtype=torch.float32)
-    scaling_method = "per_token" if substate == "conv" and rh else "per_channel"
+    scaling_method = "per_token" if substate == "conv" and not asym else "per_channel"
     payload = _KVWeaveCodec.quantize_mamba_substate_4bit(
         tensor,
         substate=substate,
         scaling_method=scaling_method,
-        rh=rh,
         asym=asym,
         device="xpu",
     )
@@ -1076,131 +936,77 @@ def test_native_substate_quant_rejects_invalid_substate():
         )
 
 
-@pytest.mark.parametrize("scaling_method", ["per_tensor", "per_channel"])
-def test_mamba_options_preserve_explicit_conv_rh_true(
-    monkeypatch: pytest.MonkeyPatch,
-    scaling_method: str,
-):
-    """Explicit conv RH setting should not be silently downgraded."""
-    monkeypatch.setenv("LMCACHE_MP_KVWEAVE_CONV_SCALING_METHOD", scaling_method)
-    monkeypatch.setenv("LMCACHE_MP_KVWEAVE_CONV_RH", "true")
+@pytest.mark.parametrize(
+    "name", ["LINEAR_RH", "CONV_RH", "SSM_RH"]
+)
+def test_mamba_options_ignore_the_removed_rh_env(monkeypatch: pytest.MonkeyPatch, name: str):
+    """Mamba RH was removed: the old switches only log a warning and never rotate."""
+    monkeypatch.setenv("LMCACHE_MP_KVWEAVE_CONV_SCALING_METHOD", "per_channel")
+    for removed in ("LINEAR_RH", "CONV_RH", "SSM_RH"):  # the image may still export them
+        monkeypatch.delenv(f"LMCACHE_MP_KVWEAVE_{removed}", raising=False)
+    monkeypatch.setenv(f"LMCACHE_MP_KVWEAVE_{name}", "true")
+    warnings = MagicMock()
+    monkeypatch.setattr(kvweave_config.logger, "warning", warnings)
 
     options = MambaCodecOptions.from_env()
 
-    assert options.conv_scaling_method == scaling_method
-    assert options.conv_rh is True
+    assert options.conv_scaling_method == "per_channel"
+    assert not hasattr(options, "conv_rh") and not hasattr(options, "ssm_rh")
+    assert warnings.call_count == 1
+    assert warnings.call_args.args[1] == f"LMCACHE_MP_KVWEAVE_{name}"
 
 
-def test_resolve_mamba_options_downgrades_rh_for_non_power_of_two_conv_dim():
-    """A group whose real conv_state shape (Qwen3.5-0.8B's per-block
-    ``(3, 6144)``, i.e. ``kernel_history=3`` x ``conv_dim=6144``) yields a
-    non-power-of-2 RH transform length under per_channel scaling (see
-    ``mamba_conv_ssm_layout_params.md`` §3.1: real shape ``[6,1,3,6144]`` ->
-    transform length 3) must have conv_rh safely downgraded to False at
-    registration time, not crash on the first store with ``rh`` now
-    defaulting to True (see ``env_vars.md``'s
-    ``LMCACHE_MP_KVWEAVE_LINEAR_RH``/``CONV_RH`` note)."""
-    # First Party
-    from lmcache.v1.client.transfer_context.kvweave_plan import (
-        _resolve_mamba_options_for_group,
+def test_mamba_payload_with_the_retired_rh_flag_is_rejected():
+    """A MQ01 payload written with the old RH bit must not be decoded with plain scaling."""
+    tensor = torch.randn(2, 4, 4, 8, 16, dtype=torch.float32)
+    payload = bytearray(
+        _KVWeaveCodec.quantize_mamba_substate_4bit(tensor, substate="ssm", scaling_method="per_token", asym=True)
     )
+    payload[6] |= KVWeaveCodecConfig.MAMBA_FLAG_RH  # flags byte: magic(4), qbit, dtype, flags
+    with pytest.raises(ValueError, match="retired RH"):
+        _KVWeaveCodec.dequantize_mamba_substate_4bit(bytes(payload))
+
+
+def _mamba_group(conv_dim: int, block_size: int = 64):
     from lmcache.v1.common.group_view import EngineGroupInfo
 
-    layers = 6
-    block_size = 64
-    conv_shape = (3, 6144)  # per_channel's RH transform length here is 3
-    ssm_shape = (128, 128)  # per_channel's RH transform length here is 2048
     layouts = (
-        MambaSubStateWireLayout(0, 3 * 6144 * 4, "torch.float32", conv_shape),
-        MambaSubStateWireLayout(
-            3 * 6144 * 4, 128 * 128 * 4, "torch.float32", ssm_shape
-        ),
+        MambaSubStateWireLayout(0, 3 * conv_dim * 4, "torch.float32", (3, conv_dim)),
+        MambaSubStateWireLayout(3 * conv_dim * 4, 128 * 128 * 4, "torch.float32", (128, 128)),
     )
-    group_info = EngineGroupInfo(
+    return EngineGroupInfo(
         engine_group_id=0,
-        layer_indices=tuple(range(layers)),
+        layer_indices=tuple(range(6)),
         tokens_per_block=block_size,
         cache_category="mamba",
         mamba_real_layout=layouts,
     )
-    options = MambaCodecOptions(
-        conv_scaling_method="per_channel",
-        conv_rh=True,
-        ssm_scaling_method="per_channel",
-        ssm_rh=True,
-        asym=True,
-        # Qwen3.5-0.8B: key_dim=value_dim=2048, so conv_dim=2048*2+2048=6144,
-        # matching this test's conv_shape.
-        conv_qkv_split=ConvQKVSplit(key_dim=2048, value_dim=2048),
-    )
-    # [L, T, H]; layers and tokens (= one block) are what the resolver reads.
-    chunk_shape = torch.Size([layers, block_size, 1])
-
-    resolved = _resolve_mamba_options_for_group(
-        group_info, chunk_shape, block_size, options
-    )
-
-    assert resolved.conv_rh is False
-    assert resolved.ssm_rh is True
-    # Untouched fields (including the input's own conv_rh) must not mutate.
-    assert options.conv_rh is True
 
 
-def test_resolve_mamba_options_keeps_rh_for_power_of_two_shapes():
-    """A group whose real conv/ssm shapes both yield a power-of-2 RH
-    transform length must keep the environment-resolved rh=True untouched.
-
-    Per ``mamba_conv_ssm_layout_params.md`` §3.1, ``per_channel`` conv_state
-    (the default scaling method) yields transform length = kernel_history
-    (here 3), which is *never* a power of 2 regardless of model size -- so
-    this uses ``per_token`` for conv (the one combination the doc's real
-    9B measurement, shape ``[6,1,3,8192]``, confirms passes: transform
-    length 8192 = 2^13) to exercise the "stays True" branch honestly. ssm's
-    ``per_channel`` (§3.2) is a power of 2 on both 0.8B and 9B, so it keeps
-    the default scaling method.
-    """
-    # First Party
+def test_validate_mamba_conv_split_accepts_the_real_conv_dim():
     from lmcache.v1.client.transfer_context.kvweave_plan import (
-        _resolve_mamba_options_for_group,
+        _validate_mamba_conv_split,
     )
-    from lmcache.v1.common.group_view import EngineGroupInfo
 
-    layers = 6
-    block_size = 64
-    conv_shape = (3, 8192)  # per_token's RH transform length here is 8192
-    ssm_shape = (128, 128)  # per_channel's RH transform length here is 4096
-    layouts = (
-        MambaSubStateWireLayout(0, 3 * 8192 * 4, "torch.float32", conv_shape),
-        MambaSubStateWireLayout(
-            3 * 8192 * 4, 128 * 128 * 4, "torch.float32", ssm_shape
-        ),
-    )
-    group_info = EngineGroupInfo(
-        engine_group_id=0,
-        layer_indices=tuple(range(layers)),
-        tokens_per_block=block_size,
-        cache_category="mamba",
-        mamba_real_layout=layouts,
-    )
     options = MambaCodecOptions(
-        conv_scaling_method="per_token",
-        conv_rh=True,
-        ssm_scaling_method="per_channel",
-        ssm_rh=True,
-        asym=True,
-        # Qwen3.5-9B: key_dim=2048, value_dim=4096, so conv_dim=8192,
-        # matching this test's conv_shape.
+        conv_scaling_method="per_token", ssm_scaling_method="per_channel", asym=True,
+        # Qwen3.5-9B: key_dim=2048, value_dim=4096, conv_dim=8192.
         conv_qkv_split=ConvQKVSplit(key_dim=2048, value_dim=4096),
     )
-    chunk_shape = torch.Size([layers, block_size, 1])
+    _validate_mamba_conv_split(_mamba_group(8192), options)
 
-    resolved = _resolve_mamba_options_for_group(
-        group_info, chunk_shape, block_size, options
+
+def test_validate_mamba_conv_split_rejects_a_mismatching_config():
+    from lmcache.v1.client.transfer_context.kvweave_plan import (
+        _validate_mamba_conv_split,
     )
 
-    assert resolved is options
-    assert resolved.conv_rh is True
-    assert resolved.ssm_rh is True
+    options = MambaCodecOptions(
+        conv_scaling_method="per_token", ssm_scaling_method="per_channel", asym=True,
+        conv_qkv_split=ConvQKVSplit(key_dim=2048, value_dim=2048),  # 6144, the real conv_dim is 8192
+    )
+    with pytest.raises(ValueError, match="conv_state last dim"):
+        _validate_mamba_conv_split(_mamba_group(8192), options)
 
 
 @requires_xpu
@@ -1213,19 +1019,19 @@ def test_xpu_quantize_mamba_jobs_matches_per_item_for_homogeneous_dtype():
     torch.manual_seed(21)
     jobs = [
         dict(tensor=torch.randn(2, 4, 8, 16).to(torch.float16),
-             substate="conv", scaling_method="per_channel", rh=True, asym=True, qbit=4),
+             substate="conv", scaling_method="per_channel", asym=True, qbit=4),
         dict(tensor=torch.randn(2, 4, 8, 16).to(torch.float16),
-             substate="conv", scaling_method="per_channel", rh=True, asym=True, qbit=4),
+             substate="conv", scaling_method="per_channel", asym=True, qbit=4),
         dict(tensor=torch.randn(2, 4, 8, 24).to(torch.float16),
-             substate="conv", scaling_method="per_channel", rh=False, asym=True, qbit=4),
+             substate="conv", scaling_method="per_channel", asym=True, qbit=4),
         dict(tensor=torch.randn(2, 4, 4, 32).to(torch.float16),
-             substate="ssm", scaling_method="per_token", rh=True, asym=False, qbit=8),
+             substate="ssm", scaling_method="per_token", asym=False, qbit=8),
     ]
     batched = _KVWeaveCodec._quantize_mamba_jobs(jobs, "xpu")
     per_item = [
         _KVWeaveCodec.quantize_mamba_substate_4bit(
             job["tensor"], substate=job["substate"], scaling_method=job["scaling_method"],
-            rh=job["rh"], asym=job["asym"], qbit=job["qbit"], device="xpu",
+            asym=job["asym"], qbit=job["qbit"], device="xpu",
         )
         for job in jobs
     ]
@@ -1241,13 +1047,13 @@ def test_xpu_quantize_mamba_jobs_handles_mixed_dtype_groups():
     torch.manual_seed(22)
     jobs = [
         dict(tensor=torch.randn(2, 4, 8, 16).to(torch.float16),
-             substate="conv", scaling_method="per_channel", rh=True, asym=True, qbit=4),
+             substate="conv", scaling_method="per_channel", asym=True, qbit=4),
         dict(tensor=torch.randn(2, 4, 8, 16).to(torch.float16),
-             substate="conv", scaling_method="per_channel", rh=True, asym=True, qbit=4),
+             substate="conv", scaling_method="per_channel", asym=True, qbit=4),
         dict(tensor=torch.randn(2, 4, 8, 24).to(torch.float16),
-             substate="conv", scaling_method="per_channel", rh=False, asym=True, qbit=4),
+             substate="conv", scaling_method="per_channel", asym=True, qbit=4),
         dict(tensor=torch.randn(2, 4, 4, 32, dtype=torch.float32),
-             substate="ssm", scaling_method="per_token", rh=True, asym=False, qbit=8),
+             substate="ssm", scaling_method="per_token", asym=False, qbit=8),
     ]
     payloads = _KVWeaveCodec._quantize_mamba_jobs(jobs, "xpu")
     for job, payload in zip(jobs, payloads):
@@ -1265,16 +1071,16 @@ def test_xpu_dequantize_mamba_payloads_matches_per_item_dispatch():
     torch.manual_seed(23)
     jobs = [
         dict(tensor=torch.randn(2, 4, 8, 16).to(torch.float16),
-             substate="conv", scaling_method="per_channel", rh=True, asym=True, qbit=4),
+             substate="conv", scaling_method="per_channel", asym=True, qbit=4),
         dict(tensor=torch.randn(2, 4, 8, 16).to(torch.float16),
-             substate="conv", scaling_method="per_channel", rh=True, asym=True, qbit=4),
+             substate="conv", scaling_method="per_channel", asym=True, qbit=4),
         dict(tensor=torch.randn(2, 4, 4, 32).to(torch.float16),
-             substate="ssm", scaling_method="per_token", rh=True, asym=False, qbit=8),
+             substate="ssm", scaling_method="per_token", asym=False, qbit=8),
     ]
     payloads = [
         _KVWeaveCodec.quantize_mamba_substate_4bit(
             job["tensor"], substate=job["substate"], scaling_method=job["scaling_method"],
-            rh=job["rh"], asym=job["asym"], qbit=job["qbit"], device="xpu",
+            asym=job["asym"], qbit=job["qbit"], device="xpu",
         )
         for job in jobs
     ]
@@ -1314,8 +1120,7 @@ def test_xpu_encode_decode_chunk_mamba_batches_homogeneous_dtype_round_trip():
     )
     codec = _KVWeaveCodec({"device": "xpu"})
     options = MambaCodecOptions(
-        conv_scaling_method="per_channel", conv_rh=True,
-        ssm_scaling_method="per_channel", ssm_rh=True,
+        conv_scaling_method="per_channel",         ssm_scaling_method="per_channel",
         asym=True, conv_qkv_split=ConvQKVSplit(key_dim=32, value_dim=32),
     )
 
@@ -1362,8 +1167,7 @@ def test_xpu_encode_decode_chunk_mamba_mixed_dtype_round_trip():
     )
     codec = _KVWeaveCodec({"device": "xpu"})
     options = MambaCodecOptions(
-        conv_scaling_method="per_channel", conv_rh=True,
-        ssm_scaling_method="per_channel", ssm_rh=True,
+        conv_scaling_method="per_channel",         ssm_scaling_method="per_channel",
         asym=True, conv_qkv_split=ConvQKVSplit(key_dim=32, value_dim=32),
     )
 
