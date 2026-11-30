@@ -26,6 +26,7 @@ from lmcache.v1.client.transfer_context.base import (
 from lmcache.v1.client.transfer_context.inline import EngineDrivenContextInline
 from lmcache.v1.client.transfer_context.kvweave_plan import (
     GroupTransferPlan,
+    attention_layer_ids,
     build_group_transfer_plan,
     local_kvweave_geometry,
 )
@@ -1475,6 +1476,24 @@ class EngineDrivenTransferContext(TransferContext):
                         ),
                     ),
                 )
+            if (
+                plan.quantized
+                and plan.mamba_options is None
+                and kvweave_config.attention_codec_kwargs.get("precond_path")
+            ):
+                plan = replace(
+                    plan, attention_layer_ids=attention_layer_ids(state.layer_names)
+                )
+                assert plan.attention_layer_ids is not None
+                # Fail registration, not the first store, on layer ids the
+                # bundle does not cover.
+                codec.bundle_tables_for(plan.attention_layer_ids)
+                logger.info(
+                    "KVWeave: kvbundle %s for %d attention layers (ids %s...)",
+                    kvweave_config.attention_codec_kwargs["precond_path"],
+                    len(plan.attention_layer_ids),
+                    plan.attention_layer_ids[:4],
+                )
             state.plan = plan
             if plan.quantized:
                 assert plan.quant_layout_desc is not None
@@ -1911,6 +1930,7 @@ class EngineDrivenTransferContext(TransferContext):
                         out,
                     )
                 else:
+                    assert state.plan is not None
                     codec.serialize_fused_paged(
                         source.layer_ptrs,
                         block_ids,
@@ -1920,6 +1940,7 @@ class EngineDrivenTransferContext(TransferContext):
                         source.dtype,
                         source.hidden,
                         out,
+                        **state.plan.codec_layer_kwargs(),
                     )
         plan.encoded = True
 
@@ -1986,6 +2007,7 @@ class EngineDrivenTransferContext(TransferContext):
                         skip_blocks,
                     )
                 else:
+                    assert state.plan is not None
                     codec.deserialize_fused_paged(
                         payload,
                         source.layer_ptrs,
@@ -1996,6 +2018,7 @@ class EngineDrivenTransferContext(TransferContext):
                         skip_blocks,
                         source.dtype,
                         source.hidden,
+                        **state.plan.codec_layer_kwargs(),
                     )
 
     def _encode_quantized_groups(
@@ -2035,6 +2058,7 @@ class EngineDrivenTransferContext(TransferContext):
                     raw_chunk,
                     slot.view(torch.uint8),
                     group_plan.attention_plane_layout,
+                    **group_plan.codec_layer_kwargs(),
                 )
 
     def _decode_quantized_chunks(
@@ -2069,6 +2093,7 @@ class EngineDrivenTransferContext(TransferContext):
                 raw_dtype,
                 chunk,
                 group_plan.attention_plane_layout,
+                **group_plan.codec_layer_kwargs(),
             )
             for chunk in chunks
         ]
