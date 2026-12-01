@@ -540,6 +540,19 @@ class TransferContext(ABC):
             RuntimeError: If register() was not called first.
         """
 
+    def prefetch_store(
+        self, request_id: str, key: Any, block_ids: list[list[int]]
+    ) -> None:
+        """Announce a store this step will submit, before the forward runs.
+
+        A context may use it to start work the store needs that does not
+        depend on the forward's output (the async SHM context sends the
+        PREPARE_STORE here, so its round trip overlaps the forward). The
+        matching :meth:`submit_store` must follow in the same step with the
+        same ``request_id``, ``key`` and ``block_ids``. The default does
+        nothing.
+        """
+
     @abstractmethod
     def submit_retrieve(
         self,
@@ -1778,12 +1791,32 @@ class EngineDrivenTransferContext(TransferContext):
                 f"{len(self._group_states)} registered groups"
             )
 
+    @staticmethod
+    def _skipped_arg(skipped: list[list[int]]) -> tuple[tuple[int, ...], ...]:
+        """The PREPARE_STORE ``skipped_chunks`` argument; ``()`` for none."""
+        return tuple(tuple(g) for g in skipped) if any(skipped) else ()
+
+    def _send_multigroup_prepare(
+        self, ctx: "EngineDrivenContext", key: Any, block_ids: list[list[int]]
+    ) -> Any:
+        """Send an SHM multi-group PREPARE_STORE now; await it later.
+
+        The future goes to :meth:`_prepare_multigroup_store` as ``prepared``
+        with the same ``key`` and ``block_ids``.
+        """
+        return ctx.send_prepare_store_grouped(  # type: ignore[attr-defined]
+            key,
+            self._instance_id,
+            self._skipped_arg(self._null_chunk_indices(block_ids)),
+        )
+
     def _prepare_multigroup_store(
         self,
         ctx: "EngineDrivenContext",
         key: Any,
         block_ids: list[list[int]],
         alloc: "_StagingAlloc | None" = None,
+        prepared: Any = None,
     ) -> "list[_GroupStorePlan] | None":
         """Decide what each group stores and where it gathers to.
 
@@ -1793,17 +1826,28 @@ class EngineDrivenTransferContext(TransferContext):
         provides each group's gather targets (the async path's pinned
         staging), otherwise gather allocates fresh CPU tensors.
 
+        Args:
+            prepared: SHM only: the future of a PREPARE_STORE already sent for
+                this ``key`` and ``block_ids`` (see
+                :meth:`_send_multigroup_prepare`); it is awaited instead of
+                sending a new one.
+
         Returns:
             One plan per group with chunks to store (an empty list when
             nothing needs storing), or ``None`` on a malformed SHM response.
         """
         skipped = self._null_chunk_indices(block_ids)
         if not isinstance(ctx, EngineDrivenContextInline):
-            result = ctx.prepare_store_grouped(
-                key,
-                self._instance_id,
-                tuple(tuple(g) for g in skipped) if any(skipped) else (),
-            )
+            if prepared is not None:
+                result = ctx.finish_prepare_store_grouped(
+                    key, self._instance_id, prepared
+                )
+            else:
+                result = ctx.prepare_store_grouped(
+                    key,
+                    self._instance_id,
+                    self._skipped_arg(skipped),
+                )
             if result is None:
                 return None
             tensors, chunk_indices, group_ids = result

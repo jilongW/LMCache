@@ -930,6 +930,41 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             )
         return
 
+    def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
+        """Bind the step's metadata and announce its stores to the worker.
+
+        The model runner binds the metadata before every forward, so this is
+        the one hook guaranteed to run ahead of it (vLLM's GPU model runner
+        calls ``start_load_kv`` after the forward for async loads). The stores
+        ``wait_for_save`` submits are already known here, which lets the
+        transfer context send their preparation now so its round trip
+        overlaps the forward.
+        """
+        super().bind_connector_metadata(connector_metadata)
+        if self.role != KVConnectorRole.WORKER or not isinstance(
+            connector_metadata, LMCacheMPConnectorMetadata
+        ):
+            return
+        store_metas = [
+            m for m in connector_metadata.requests if m.direction == "STORE"
+        ]
+        if not store_metas:
+            return
+        worker_adapter = getattr(self, "worker_adapter", None)
+        prefetch = getattr(worker_adapter, "batched_prefetch_store_requests", None)
+        if prefetch is None:
+            return
+        try:
+            prefetch(
+                [m.request_id for m in store_metas],
+                [m.op for m in store_metas],
+                cache_salts=[m.cache_salt for m in store_metas],
+                request_configs_list=[m.request_configs for m in store_metas],
+            )
+        except Exception:
+            # Only an optimization: the stores then prepare as before.
+            logger.exception("Failed to prefetch this step's store preparation")
+
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs: Any) -> None:
         """
         Start loading the KV cache from the connector to vLLM's paged
