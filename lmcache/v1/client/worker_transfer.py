@@ -9,6 +9,7 @@ from math import lcm
 from typing import Any, Callable, Protocol, cast
 import os
 import threading
+import time
 
 # Third Party
 import torch
@@ -1246,6 +1247,77 @@ class EngineDrivenTransferContext(TransferContext):
             supported_transfer_mode,
             max(1, len(self._group_states)),
             sum(state.quantized for state in self._group_states),
+        )
+        self._warmup_paged_kvweave(kv_caches)
+
+    def _warmup_paged_kvweave(self, kv_caches: dict[str, torch.Tensor]) -> None:
+        """Run each in-place quantized group's encode and decode once at register.
+
+        The first launch of the XPU quantize/dequantize kernels in a process
+        loads and initializes the device code (with a SPIR-V-only build it is
+        JIT-compiled: ~90 s on Arc B390; tens of ms per kernel with an AOT
+        build), and the first launches also set up per-process state (pinned
+        staging, cached tables). Left to the first store and retrieve, that
+        lands on the first request -- measured ~0.5 s of engine stall with an
+        AOT build. Here it is paid once, on the registering thread, before any
+        request runs.
+
+        A chunk made of the engine's null block is quantized into a scratch
+        buffer and decoded back into the null block, so no live KV is touched:
+        the null block only stands for absent data and nothing has run yet.
+        Failures are logged and ignored (the first real transfer then pays the
+        cost as before). ``LMCACHE_MP_KVWEAVE_WARMUP=0`` skips it.
+        """
+        if os.environ.get("LMCACHE_MP_KVWEAVE_WARMUP", "1").strip() == "0":
+            return
+        groups = [
+            gid
+            for gid, state in enumerate(self._group_states)
+            if state.quantized
+            and (
+                state.store_route is StoreRoute.PAGED
+                or state.retrieve_route is RetrieveRoute.PAGED
+            )
+        ]
+        if not groups or self._kvweave_codec is None:
+            return
+        # The engine usually still has its own initialization queued on the
+        # device (e.g. zero-filling the KV cache). Waiting for it here costs no
+        # startup time -- the engine waits for it anyway -- but keep it out of
+        # the warmup timing so the log reflects the kernels only.
+        device = _get_kv_device(kv_caches)
+        queued_start = time.perf_counter()
+        synchronize_device(device)
+        start = time.perf_counter()
+        for gid in groups:
+            state = self._group_states[gid]
+            try:
+                block_ids = [self._null_block_id] * state.blocks_in_chunk
+                layout = state.transfer_layout_desc
+                slot = torch.zeros(layout.shapes[0], dtype=layout.dtypes[0])
+                plan = _GroupStorePlan(gid, [0], [slot])
+                if state.store_route is StoreRoute.PAGED:
+                    self._encode_paged_group(plan, kv_caches, block_ids)
+                if state.retrieve_route is RetrieveRoute.PAGED:
+                    if state.store_route is not StoreRoute.PAGED:
+                        # No paged encode to produce a payload with: decoding
+                        # garbage is not worth it, the encode side is warm.
+                        continue
+                    self._decode_paged_group(kv_caches, gid, block_ids, [slot], 0, 0)
+                synchronize_device(device)
+            except Exception:
+                logger.warning(
+                    "KVWeave warmup of group %d failed; its first transfer will "
+                    "pay the kernel initialization instead",
+                    gid,
+                    exc_info=True,
+                )
+        logger.info(
+            "KVWeave kernels warmed up for %d group(s) in %.2f s "
+            "(after %.2f s waiting for work the engine had queued)",
+            len(groups),
+            time.perf_counter() - start,
+            start - queued_start,
         )
 
     def _plan_paged_routes(
