@@ -4,6 +4,8 @@
 # Standard
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
+import contextlib
+import os
 import threading
 
 # Third Party
@@ -17,6 +19,7 @@ from lmcache.v1.client.transfer_context.base import (
     gather_paged_kv_to_cpu,
 )
 from lmcache.v1.client.transfer_context.inline import EngineDrivenContextInline
+from lmcache.v1.client.transfer_context.kvweave_route import StoreRoute
 from lmcache.v1.client.worker_transfer import (
     EngineDrivenTransferContext,
     IPCEvent,
@@ -32,6 +35,9 @@ logger = init_logger(__name__)
 # async engine-driven store path. >1 so that a slow gather for one store does
 # not block the commit of another store whose gather already finished.
 DEFAULT_ENGINE_DRIVEN_COMMIT_WORKERS = 4
+
+# "0" disables the eager store path (see _store_eager_enqueue_ok).
+ENV_EAGER_STORE_ENQUEUE = "LMCACHE_MP_ENGINE_DRIVEN_EAGER_ENCODE"
 
 
 # TODO: async retrieve path TBD, but benefit might be very limited
@@ -412,6 +418,10 @@ class AsyncEngineDrivenTransferContext(EngineDrivenTransferContext):
             on success, ``False`` on failure.
         """
         self._check_group_block_ids(block_ids)
+        if self._store_eager_enqueue_ok(engine_driven_context):
+            return self._submit_store_multigroup_eager(
+                engine_driven_context, request_id, key, kv_caches, block_ids
+            )
         completion: MessagingFuture[bool] = MessagingFuture()
         commit_executor = self._commit_executor
         inline = isinstance(engine_driven_context, EngineDrivenContextInline)
@@ -530,6 +540,157 @@ class AsyncEngineDrivenTransferContext(EngineDrivenTransferContext):
             completion.set_result(False)
             return completion
 
+        return completion
+
+    def _store_eager_enqueue_ok(self, engine_driven_context: EngineDrivenContext) -> bool:
+        """Whether a multi-group store can take the eager-enqueue path.
+
+        That needs the SHM transport (the encode writes into the reserved slots)
+        and every group quantized in place from paged KV by encoders that can
+        enqueue without waiting. ``LMCACHE_MP_ENGINE_DRIVEN_EAGER_ENCODE=0``
+        turns it off.
+        """
+        if os.environ.get(ENV_EAGER_STORE_ENQUEUE, "1").strip() == "0":
+            return False
+        codec = self._kvweave_codec
+        if (
+            codec is None
+            or isinstance(engine_driven_context, EngineDrivenContextInline)
+            or not self._group_states
+        ):
+            return False
+        for state in self._group_states:
+            if not state.quantized or state.store_route is not StoreRoute.PAGED:
+                return False
+            mamba_options = state.plan.mamba_options if state.plan is not None else None
+            if not codec.supports_nonblocking_paged_encode(mamba_options):
+                return False
+        return True
+
+    def _submit_store_multigroup_eager(
+        self,
+        engine_driven_context: EngineDrivenContext,
+        request_id: str,
+        key: Any,
+        kv_caches: dict[str, torch.Tensor],
+        block_ids: list[list[int]],
+    ) -> MessagingFuture:
+        """Multi-group store whose encode is enqueued right behind the forward.
+
+        The async path otherwise launches the encode from a background thread on
+        the copy stream, where (on an iGPU that does not overlap the two queues)
+        it waits behind whatever forward work the engine has queued meanwhile --
+        about one step, ~0.5-1 s per store, during which the request's blocks
+        stay pinned. Here the forward thread reserves the SHM slots (one prepare
+        RPC) and enqueues every group's quantize kernels and device-to-host
+        copies on the current stream, so they run straight after the forward
+        that produced the KV and need no wait on its event (the stream is in
+        order). Only the event wait and the commit run in the background. The
+        GPU work is the same as on the other path; it just is not delayed.
+
+        Args:
+            engine_driven_context: The SHM context this store was admitted against.
+            request_id: External request identifier (used for logging).
+            key: LMCache key object for the store range.
+            kv_caches: Worker KV cache tensors keyed by layer name.
+            block_ids: Engine block IDs to store, one list per LMCache group.
+
+        Returns:
+            A :class:`MessagingFuture` resolving to ``True`` on success.
+        """
+        completion: MessagingFuture[bool] = MessagingFuture()
+        with self._inflight_lock:
+            if self._is_closing:
+                completion.set_result(False)
+                return completion
+        # The slots are written by the device after this call returns, so the
+        # context must stay open (SHM mapped) until the background commit has
+        # waited for them; the guard is released there.
+        guard = contextlib.ExitStack()
+        plans: Any = None
+        encode_done: Any | None = None
+        try:
+            guard.enter_context(engine_driven_context.transfer_guard())
+            plans = self._prepare_multigroup_store(
+                engine_driven_context, key, [list(ids) for ids in block_ids]
+            )
+            if not plans:
+                # None: malformed SHM response; []: every chunk already cached
+                # or all-null.
+                guard.close()
+                completion.set_result(plans is not None)
+                return completion
+            stream = torch_dev.current_stream()
+            with torch.inference_mode():
+                for plan in plans:
+                    self._encode_paged_group(
+                        plan, kv_caches, block_ids[plan.gid], nonblocking=True
+                    )
+            encode_done = torch_dev.Event()
+            encode_done.record(stream)
+            with self._inflight_lock:
+                self._inflight_gather_events.add(encode_done)
+        except ContextClosedError:
+            logger.info(
+                "Multi-group store for request_id=%s dropped: transfer context closing",
+                request_id,
+            )
+            guard.close()
+            completion.set_result(False)
+            return completion
+        except Exception:
+            logger.exception(
+                "Eager engine-driven multi-group store failed for request_id=%s",
+                request_id,
+            )
+            # Part of the encode may be in flight into the reserved slots: let it
+            # land before the guard lets the SHM go.
+            try:
+                torch_dev.current_stream().synchronize()
+            finally:
+                guard.close()
+            completion.set_result(False)
+            return completion
+
+        def _wait_and_commit() -> None:
+            ok = False
+            try:
+                encode_done.synchronize()
+                with self._commit_lock:
+                    ok = self._commit_multigroup(
+                        engine_driven_context, key, plans, [[] for _ in plans]
+                    )
+                if not ok:
+                    logger.error(
+                        "Eager engine-driven multi-group commit_store failed for "
+                        "request_id=%s",
+                        request_id,
+                    )
+            except ContextClosedError:
+                ok = False
+            except Exception:
+                logger.exception(
+                    "Eager engine-driven multi-group commit failed for request_id=%s",
+                    request_id,
+                )
+                ok = False
+            finally:
+                try:
+                    encode_done.synchronize()
+                except Exception:
+                    logger.exception("Failed to wait for the encode event")
+                self._release_plans(plans)
+                with self._inflight_lock:
+                    self._inflight_gather_events.discard(encode_done)
+                guard.close()
+                completion.set_result(ok)
+
+        try:
+            self._commit_executor.submit(_wait_and_commit)
+        except Exception:
+            # Executor shut down: finish here rather than leak the slots/guard.
+            logger.exception("Failed to submit the eager store commit")
+            _wait_and_commit()
         return completion
 
     def flush_inflight_stores(self) -> None:
