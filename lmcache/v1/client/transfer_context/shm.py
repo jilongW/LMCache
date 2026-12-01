@@ -280,7 +280,34 @@ class EngineDrivenContextShm(EngineDrivenContext):
             chunk is already cached in every group; otherwise three parallel
             per-slot lists ``(tensors, chunk_indices, group_ids)``.
         """
-        future = self.req_client.prepare_store(key, instance_id, skipped_chunks)
+        return self.finish_prepare_store_grouped(
+            key,
+            instance_id,
+            self.send_prepare_store_grouped(key, instance_id, skipped_chunks),
+        )
+
+    def send_prepare_store_grouped(
+        self,
+        key: IPCCacheServerKey,
+        instance_id: int,
+        skipped_chunks: tuple[tuple[int, ...], ...] = (),
+    ) -> Any:
+        """Send the multi-group PREPARE_STORE without waiting for the reply.
+
+        Lets a caller overlap the round trip with other work; pass the
+        returned future to :meth:`finish_prepare_store_grouped`. The server
+        reserves the slots when it handles the request.
+        """
+        return self.req_client.prepare_store(key, instance_id, skipped_chunks)
+
+    def finish_prepare_store_grouped(
+        self, key: IPCCacheServerKey, instance_id: int, future: Any
+    ) -> tuple[list[torch.Tensor], list[int], list[int]] | None:
+        """Wait for a :meth:`send_prepare_store_grouped` reply and map its slots.
+
+        Returns:
+            Same as :meth:`prepare_store_grouped`.
+        """
         if not future.wait(timeout=self.mq_timeout):
             raise LMCacheTimeoutError(
                 f"PREPARE_STORE timed out for instance_id={instance_id} "

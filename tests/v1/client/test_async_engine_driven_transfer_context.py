@@ -680,6 +680,20 @@ class _CountingGuardShm:
     def prepare_store_grouped(
         self, _key: object, _instance_id: int, _skipped: object
     ) -> tuple[list[torch.Tensor], list[int], list[int]]:
+        self.sync_prepares = getattr(self, "sync_prepares", 0) + 1
+        return self.slots, [0, 0], [0, 1]
+
+    def send_prepare_store_grouped(
+        self, key: object, _instance_id: int, _skipped: object
+    ) -> object:
+        self.sent = getattr(self, "sent", []) + [key]
+        return ("future", key)
+
+    def finish_prepare_store_grouped(
+        self, key: object, _instance_id: int, future: object
+    ) -> tuple[list[torch.Tensor], list[int], list[int]]:
+        assert future == ("future", key)
+        self.finished = getattr(self, "finished", 0) + 1
         return self.slots, [0, 0], [0, 1]
 
     def commit_store(self, _key: object, _instance_id: int, chunks: object) -> bool:
@@ -807,3 +821,48 @@ def test_eager_store_falls_back_when_not_eligible(
     assert not ctx2._store_eager_enqueue_ok(shm2)  # type: ignore[arg-type]
     ctx2.close()
 
+
+def test_prefetched_prepare_is_consumed_by_the_matching_store(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """prefetch_store sends PREPARE_STORE before the forward; the store then
+    only waits for that reply instead of sending its own."""
+    gate = threading.Event()
+    gate.set()
+    ctx, shm, _ = _eager_context(monkeypatch, gate)
+    kv = {"layer_0": torch.zeros(1), "layer_1": torch.zeros(1)}
+    key = ("k", 1)
+    ctx.prefetch_store("r1", key, [[5], [6]])
+    assert shm.sent == [key] and not hasattr(shm, "finished")
+    future = ctx.submit_store("r1", key, kv, [[5], [6]], _FakeEvent(gate), 1)
+    assert future.result(timeout=1) is True
+    assert shm.finished == 1
+    assert getattr(shm, "sync_prepares", 0) == 0
+    assert ctx._early_prepares == {}
+    ctx.close()
+
+
+def test_mismatched_prefetch_falls_back_to_a_fresh_prepare(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gate = threading.Event()
+    gate.set()
+    ctx, shm, _ = _eager_context(monkeypatch, gate)
+    kv = {"layer_0": torch.zeros(1), "layer_1": torch.zeros(1)}
+    ctx.prefetch_store("r1", ("k", 1), [[5], [6]])
+    # Block ids changed between the prefetch and the store.
+    future = ctx.submit_store("r1", ("k", 1), kv, [[5], [7]], _FakeEvent(gate), 1)
+    assert future.result(timeout=1) is True
+    assert shm.sync_prepares == 1 and not hasattr(shm, "finished")
+    assert ctx._early_prepares == {}
+    ctx.close()
+
+
+def test_prefetch_is_a_noop_when_the_eager_path_is_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gate = threading.Event()
+    ctx, shm, _ = _eager_context(monkeypatch, gate, nonblocking_supported=False)
+    ctx.prefetch_store("r1", ("k", 1), [[5], [6]])
+    assert not hasattr(shm, "sent") and ctx._early_prepares == {}
+    ctx.close()
