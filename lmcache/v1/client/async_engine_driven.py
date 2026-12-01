@@ -114,6 +114,12 @@ class AsyncEngineDrivenTransferContext(EngineDrivenTransferContext):
             tuple[tuple[int, ...], torch.dtype], list[torch.Tensor]
         ] = {}
         self._is_closing = False
+        # request_id -> (context, key, block_ids, PREPARE_STORE future) sent by
+        # prefetch_store before the forward; consumed by the step's store.
+        # Only the forward thread touches it.
+        self._early_prepares: dict[
+            str, tuple[Any, Any, tuple[tuple[int, ...], ...], Any]
+        ] = {}
 
     def _alloc_pinned_staging(
         self, shape: torch.Size, dtype: torch.dtype, count: int
@@ -542,6 +548,82 @@ class AsyncEngineDrivenTransferContext(EngineDrivenTransferContext):
 
         return completion
 
+    def prefetch_store(
+        self, request_id: str, key: Any, block_ids: list[list[int]]
+    ) -> None:
+        """Send this step's PREPARE_STORE before the forward (eager path only).
+
+        The eager store needs its SHM slots before it can enqueue the encode,
+        so without this the forward thread waits for one PREPARE_STORE round
+        trip (~2 ms) after every forward. Sent here, the reply arrives while
+        the forward runs. The server reserves the slots a forward earlier;
+        nothing else changes (dedup against L1, skipped all-null chunks).
+
+        A reservation is released only by its commit, so a prefetch the step's
+        store does not consume stays reserved -- the same as a store that fails
+        after its prepare -- and is logged.
+        """
+        engine_driven_context = self._engine_driven_context
+        if (
+            engine_driven_context is None
+            or self._is_closing
+            or not self._group_states
+            or not self._store_eager_enqueue_ok(engine_driven_context)
+        ):
+            return
+        try:
+            self._check_group_block_ids(block_ids)
+            snapshot = tuple(tuple(ids) for ids in block_ids)
+            stale = self._early_prepares.pop(request_id, None)
+            if stale is not None:
+                logger.warning(
+                    "Prefetched PREPARE_STORE for request_id=%s was never "
+                    "consumed; its reservation stays until the instance "
+                    "unregisters",
+                    request_id,
+                )
+            future = self._send_multigroup_prepare(
+                engine_driven_context, key, [list(ids) for ids in block_ids]
+            )
+            self._early_prepares[request_id] = (
+                engine_driven_context, key, snapshot, future
+            )
+        except Exception:
+            # The store then prepares synchronously as before.
+            logger.exception(
+                "Failed to prefetch PREPARE_STORE for request_id=%s", request_id
+            )
+
+    def _take_early_prepare(
+        self,
+        engine_driven_context: EngineDrivenContext,
+        request_id: str,
+        key: Any,
+        block_ids: list[list[int]],
+    ) -> Any:
+        """Pop the prefetched PREPARE_STORE future for this exact store, if any.
+
+        It must have been sent on the same transfer context (a re-registration
+        swaps it) for the same key and block ids.
+        """
+        entry = self._early_prepares.pop(request_id, None)
+        if entry is None:
+            return None
+        early_ctx, early_key, early_ids, future = entry
+        if (
+            early_ctx is engine_driven_context
+            and early_key == key
+            and early_ids == tuple(tuple(ids) for ids in block_ids)
+        ):
+            return future
+        logger.warning(
+            "Prefetched PREPARE_STORE for request_id=%s does not match its "
+            "store (context, key or block ids changed); preparing again. The prefetched "
+            "reservation stays until the instance unregisters",
+            request_id,
+        )
+        return None
+
     def _store_eager_enqueue_ok(self, engine_driven_context: EngineDrivenContext) -> bool:
         """Whether a multi-group store can take the eager-enqueue path.
 
@@ -609,10 +691,16 @@ class AsyncEngineDrivenTransferContext(EngineDrivenTransferContext):
         guard = contextlib.ExitStack()
         plans: Any = None
         encode_done: Any | None = None
+        prepared = self._take_early_prepare(
+            engine_driven_context, request_id, key, block_ids
+        )
         try:
             guard.enter_context(engine_driven_context.transfer_guard())
             plans = self._prepare_multigroup_store(
-                engine_driven_context, key, [list(ids) for ids in block_ids]
+                engine_driven_context,
+                key,
+                [list(ids) for ids in block_ids],
+                prepared=prepared,
             )
             if not plans:
                 # None: malformed SHM response; []: every chunk already cached

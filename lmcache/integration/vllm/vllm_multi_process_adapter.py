@@ -2119,6 +2119,47 @@ class LMCacheMPWorkerAdapter:
                 request_configs=request_configs,
             )
 
+    def batched_prefetch_store_requests(
+        self,
+        request_ids: list[str],
+        ops: list[LoadStoreOp],
+        cache_salts: list[str] | None = None,
+        request_configs_list: list[dict[str, Any] | None] | None = None,
+    ) -> None:
+        """Announce, before the forward, the stores this step will submit.
+
+        Lets the transfer context start what a store needs ahead of the
+        forward's output (see ``TransferContext.prefetch_store``). Must be
+        followed in the same step by :meth:`batched_submit_store_requests`
+        with the same requests. A no-op on ranks and in states where no store
+        will be submitted.
+
+        Args:
+            request_ids: The IDs of the requests that will store this step.
+            ops: Their store LoadStoreOps, parallel to ``request_ids``.
+            cache_salts: Per-request isolation salts; ``""`` when ``None``.
+            request_configs_list: Optional per-request LMCache request configs.
+        """
+        transfer_ctx = self.transfer_ctx
+        if transfer_ctx is None or not self.is_kv_writer or not self.is_healthy:
+            return
+        if cache_salts is None:
+            cache_salts = [""] * len(request_ids)
+        if request_configs_list is None:
+            request_configs_list = [None] * len(request_ids)
+        for request_id, op, salt, request_configs in zip(
+            request_ids, ops, cache_salts, request_configs_list, strict=True
+        ):
+            key = self._create_key(
+                op.token_bytes,
+                op.start,
+                op.end,
+                request_id=request_id,
+                cache_salt=salt,
+                request_configs=request_configs,
+            )
+            transfer_ctx.prefetch_store(request_id, key, self._block_ids_per_group(op))
+
     @_lmcache_nvtx_annotate
     def batched_submit_retrieve_requests(
         self,
