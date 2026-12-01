@@ -296,6 +296,24 @@ class _KVWeaveCodec:
             and self._paged_fused_geometry_ok(hidden, tokens)
         )
 
+    def supports_nonblocking_paged_encode(self, mamba_options: MambaCodecOptions | None = None) -> bool:
+        """Whether the paged encoders can enqueue their work without waiting for it.
+
+        With ``nonblocking=True`` :meth:`serialize_fused_paged` and
+        :meth:`serialize_mamba_paged_into` return once the quantize kernels and the
+        device-to-host copies into ``out`` are enqueued on the current stream;
+        ``out`` is complete only after that stream's work so far has finished.
+        Needs a native module that has the ``nonblocking`` option (older builds
+        lack it), and is not available for the spectral (svd) ssm codec.
+
+        Args:
+            mamba_options: The Mamba group's options, or ``None`` for attention.
+        """
+        if mamba_options is not None and mamba_options.ssm_codec == "svd":
+            return False
+        names = ("kvweave_serialize_fused_paged_direct", "kvweave_serialize_mamba_state_paged")
+        return all("nonblocking" in (getattr(getattr(self.native, n, None), "__doc__", None) or "") for n in names)
+
     def supports_paged_fused_decode(self, hidden: int, tokens: int | None = None) -> bool:
         """Whether a fused-K/V payload can be dequantized straight into paged KV.
 
@@ -318,6 +336,7 @@ class _KVWeaveCodec:
         hidden: int,
         out: torch.Tensor,
         attention_layer_ids: Sequence[int] | None = None,
+        nonblocking: bool = False,
     ) -> int:
         """Quantize one fused-K/V chunk straight from paged KV into ``out``.
 
@@ -331,6 +350,8 @@ class _KVWeaveCodec:
             hidden: Fused content width (``num_heads * 2 * head_size``).
             out: Contiguous uint8 CPU tensor receiving the payload.
             attention_layer_ids: Decoder layer index of each layer of the chunk; needed (and only used) with a kvbundle.
+            nonblocking: Return once the work is enqueued on the current stream; see
+                :meth:`supports_nonblocking_paged_encode`.
 
         Returns:
             Number of payload bytes written to ``out``.
@@ -348,6 +369,8 @@ class _KVWeaveCodec:
         )
         head_num = self._fused_head_num(hidden)
         head_dim = self._fused_head_dim(hidden)
+        if nonblocking:
+            extra = {**extra, "nonblocking": True}
         return int(
             self.native.kvweave_serialize_fused_paged_direct(
                 layer_ptrs, block_ids, block_size, block_stride_elems, num_blocks,
@@ -540,6 +563,7 @@ class _KVWeaveCodec:
         mamba_layout: tuple[MambaSubStateWireLayout, MambaSubStateWireLayout],
         mamba_options: MambaCodecOptions,
         out: torch.Tensor,
+        nonblocking: bool = False,
     ) -> int:
         """Quantize one Mamba chunk straight from paged KV pages into ``out``.
 
@@ -554,6 +578,10 @@ class _KVWeaveCodec:
             mamba_layout: ``(conv, ssm)`` byte layout inside one page.
             mamba_options: Resolved Mamba codec options for this group.
             out: Contiguous uint8 CPU tensor receiving the payload.
+            nonblocking: Return once the work is enqueued on the current stream; see
+                :meth:`supports_nonblocking_paged_encode`. Only the zero-copy
+                assembly into a contiguous uint8 CPU ``out`` honours it; the svd
+                ssm codec and the other paths still wait.
 
         Returns:
             Number of payload bytes written to ``out``.
@@ -590,11 +618,14 @@ class _KVWeaveCodec:
             header, blocks_num, heads, head_dim = self._mamba_state_params(
                 shape, dtype, substate, scaling_method, mamba_options.asym, qbit
             )
+            # Without ``dest`` the native call returns bytes, so it must wait.
+            async_kwargs = {"nonblocking": True} if nonblocking and dest is not None else {}
             result = self.native.kvweave_serialize_mamba_state_paged(
                 layer_ptrs, block_ids, num_blocks, page_stride_bytes, base_off,
                 head_dim, row_stride_bytes, int(np.prod(tail[:-1])), dtype, header,
                 qbit, blocks_num, heads, head_dim,
                 asym=mamba_options.asym, scaling_method=scaling_method, out=dest,
+                **async_kwargs,
             )
             return int(result) if dest is not None else bytes(result)
 

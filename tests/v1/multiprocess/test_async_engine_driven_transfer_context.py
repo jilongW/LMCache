@@ -658,3 +658,152 @@ def test_flush_inflight_stores_waits_for_pending_multigroup_gather(
     assert flushed.is_set()
     assert future.result(timeout=1) is True
     ctx.close()
+
+
+class _CountingGuardShm:
+    """SHM-like context whose transfer_guard counts how many holders it has."""
+
+    def __init__(self, slots: list[torch.Tensor]) -> None:
+        self.slots = slots
+        self.held = 0
+        self.commits: list[threading.Thread] = []
+        self.held_at_commit: list[int] = []
+
+    @contextmanager
+    def transfer_guard(self) -> Iterator[None]:
+        self.held += 1
+        try:
+            yield
+        finally:
+            self.held -= 1
+
+    def prepare_store_grouped(
+        self, _key: object, _instance_id: int, _skipped: object
+    ) -> tuple[list[torch.Tensor], list[int], list[int]]:
+        return self.slots, [0, 0], [0, 1]
+
+    def commit_store(self, _key: object, _instance_id: int, chunks: object) -> bool:
+        assert chunks == []
+        self.commits.append(threading.current_thread())
+        self.held_at_commit.append(self.held)
+        return True
+
+    def close(self) -> None:
+        return None
+
+
+def _eager_context(
+    monkeypatch: pytest.MonkeyPatch,
+    encode_gate: threading.Event,
+    *,
+    nonblocking_supported: bool = True,
+) -> tuple[AsyncEngineDrivenTransferContext, _CountingGuardShm, list[Any]]:
+    """Async context with two quantized, paged-route groups over a fake SHM."""
+    # First Party
+    from lmcache.v1.distributed.api import MemoryLayoutDesc
+    from lmcache.v1.multiprocess.transfer_context.kvweave_route import StoreRoute
+
+    monkeypatch.setattr(async_engine_driven, "torch_dev", _FakeTorchDev(encode_gate))
+    ctx = AsyncEngineDrivenTransferContext(1, MagicMock(), commit_workers=2)
+    layout = MemoryLayoutDesc(shapes=[torch.Size([4])], dtypes=[torch.uint8])
+    ctx._group_states = [
+        worker_transfer._GroupState(
+            layer_names=[f"layer_{gid}"],
+            engine_kv_format=MagicMock(),
+            blocks_in_chunk=1,
+            blocks_per_window=1,
+            layout_desc=layout,
+            plan=SimpleNamespace(
+                quantized=True, quant_layout_desc=layout, mamba_options=None
+            ),
+            store_route=StoreRoute.PAGED,
+        )
+        for gid in range(2)
+    ]
+    codec = MagicMock()
+    codec.supports_nonblocking_paged_encode.return_value = nonblocking_supported
+    ctx._kvweave_codec = codec
+    shm = _CountingGuardShm([torch.zeros(4, dtype=torch.uint8) for _ in range(2)])
+    ctx._engine_driven_context = shm  # type: ignore[assignment]
+    encodes: list[Any] = []
+
+    def _encode(plan: Any, _kv: object, _ids: object, nonblocking: bool = False) -> None:
+        encodes.append((plan.gid, nonblocking, threading.current_thread()))
+        plan.encoded = True
+
+    monkeypatch.setattr(ctx, "_encode_paged_group", _encode)
+    return ctx, shm, encodes
+
+
+def test_eager_store_enqueues_on_the_forward_thread_and_commits_after_the_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every group is encoded nonblocking on the calling thread before
+    submit_store returns; the commit waits for the encode event in the
+    background, and the transfer guard is held until after the commit."""
+    encode_gate = threading.Event()
+    ctx, shm, encodes = _eager_context(monkeypatch, encode_gate)
+    kv = {"layer_0": torch.zeros(1), "layer_1": torch.zeros(1)}
+
+    future = ctx.submit_store("r1", object(), kv, [[5], [6]], _FakeEvent(encode_gate), 1)
+
+    me = threading.current_thread()
+    assert [(gid, nb, th) for gid, nb, th in encodes] == [(0, True, me), (1, True, me)]
+    assert not future.query()
+    assert shm.held == 1  # guard still held while the device writes the slots
+    assert len(ctx._inflight_gather_events) == 1
+    encode_gate.set()
+    assert future.result(timeout=1) is True
+    assert len(shm.commits) == 1 and shm.commits[0] is not me
+    assert shm.held_at_commit == [1]
+    assert shm.held == 0
+    assert ctx._inflight_gather_events == set()
+    ctx.close()
+
+
+def test_eager_store_flush_waits_for_the_encode_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    encode_gate = threading.Event()
+    ctx, _, _ = _eager_context(monkeypatch, encode_gate)
+    kv = {"layer_0": torch.zeros(1), "layer_1": torch.zeros(1)}
+    future = ctx.submit_store("r1", object(), kv, [[5], [6]], _FakeEvent(encode_gate), 1)
+
+    flushed = threading.Event()
+    t = threading.Thread(
+        target=lambda: (ctx.flush_inflight_stores(), flushed.set()), daemon=True
+    )
+    t.start()
+    assert not flushed.wait(timeout=0.05)
+    encode_gate.set()
+    t.join(timeout=2)
+    assert flushed.is_set()
+    assert future.result(timeout=1) is True
+    ctx.close()
+
+
+def test_eager_store_falls_back_when_not_eligible(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Disabled by env, by an encoder without nonblocking, or on inline."""
+    # First Party
+    from lmcache.v1.multiprocess.transfer_context.inline import (
+        EngineDrivenContextInline,
+    )
+
+    gate = threading.Event()
+    ctx, shm, _ = _eager_context(monkeypatch, gate)
+    assert ctx._store_eager_enqueue_ok(shm)  # type: ignore[arg-type]
+    monkeypatch.setenv(async_engine_driven.ENV_EAGER_STORE_ENQUEUE, "0")
+    assert not ctx._store_eager_enqueue_ok(shm)  # type: ignore[arg-type]
+    monkeypatch.delenv(async_engine_driven.ENV_EAGER_STORE_ENQUEUE)
+    inline = EngineDrivenContextInline(
+        metadata=MagicMock(), req_client=MagicMock(), mq_timeout=0.1
+    )
+    assert not ctx._store_eager_enqueue_ok(inline)
+    ctx.close()
+
+    ctx2, shm2, _ = _eager_context(monkeypatch, gate, nonblocking_supported=False)
+    assert not ctx2._store_eager_enqueue_ok(shm2)  # type: ignore[arg-type]
+    ctx2.close()
+

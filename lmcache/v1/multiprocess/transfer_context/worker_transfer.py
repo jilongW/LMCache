@@ -1880,12 +1880,24 @@ class EngineDrivenTransferContext(TransferContext):
         plan: "_GroupStorePlan",
         kv_caches: dict[str, torch.Tensor],
         group_block_ids: list[int],
+        nonblocking: bool = False,
     ) -> None:
-        """Quantize a group's chunks straight from paged KV into its SHM slots."""
+        """Quantize a group's chunks straight from paged KV into its SHM slots.
+
+        Args:
+            plan: The group's store plan; ``plan.out`` are its SHM slots.
+            kv_caches: The worker's KV tensors.
+            group_block_ids: The group's block ids for the whole request.
+            nonblocking: Only enqueue the work on the current stream; the slots
+                are complete once that stream reaches this point (see
+                ``KVWeaveCodec.supports_nonblocking_paged_encode``).
+        """
         state = self._group_states[plan.gid]
         source = self._check_paged_source(state, kv_caches)
         codec = self._kvweave_codec
         assert codec is not None and plan.out is not None
+        # Only passed when set, so the blocking call is unchanged for any codec.
+        async_kwargs = {"nonblocking": True} if nonblocking else {}
         with torch.inference_mode():
             for chunk, slot in zip(plan.chunk_indices, plan.out, strict=True):
                 block_ids = self._chunk_block_ids(
@@ -1910,6 +1922,7 @@ class EngineDrivenTransferContext(TransferContext):
                         layout,
                         group_plan.mamba_options,
                         out,
+                        **async_kwargs,
                     )
                 else:
                     assert state.plan is not None
@@ -1923,6 +1936,7 @@ class EngineDrivenTransferContext(TransferContext):
                         source.hidden,
                         out,
                         **state.plan.codec_layer_kwargs(),
+                        **async_kwargs,
                     )
         plan.encoded = True
 

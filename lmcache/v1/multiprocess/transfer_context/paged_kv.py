@@ -12,6 +12,7 @@ from __future__ import annotations
 
 # Standard
 from dataclasses import dataclass
+from typing import Any
 import threading
 
 # Third Party
@@ -33,7 +34,8 @@ logger = init_logger(__name__)
 # Block-id tensors are tiny but uploaded per chunk; reuse them by value.
 _BLOCK_IDS_CACHE_LIMIT = 256
 _block_ids_cache_lock = threading.Lock()
-_block_ids_cache: dict[tuple[object, ...], torch.Tensor] = {}
+# key -> (device tensor, stream it was uploaded on, event recorded after the upload)
+_block_ids_cache: dict[tuple[object, ...], tuple[torch.Tensor, Any, Any]] = {}
 
 
 @dataclass(frozen=True)
@@ -269,19 +271,34 @@ def paged_block_ids_tensor(block_ids: list[int], device: torch.device) -> torch.
         block_ids: The chunk's engine block ids.
         device: Accelerator the paged KV lives on.
 
+    The upload is asynchronous on the current stream: a plain
+    ``torch.tensor(list, device=...)`` copies from pageable memory and waits for
+    all work already queued on the device (on an engine thread that is the whole
+    in-flight forward, ~0.2-0.5 s), whereas a pinned non-blocking copy returns
+    at once. The tensor is ready for work enqueued after it on the same stream;
+    a cached tensor handed to another stream makes that stream wait for the
+    upload first.
+
     Returns:
         An int64 tensor on ``device``; do not modify it.
     """
     key = ("block_ids", device.type, device.index, *block_ids)
+    backend = getattr(torch, device.type)
+    stream = backend.current_stream(device)
     with _block_ids_cache_lock:
         cached = _block_ids_cache.get(key)
     if cached is not None:
-        return cached
-    tensor = torch.tensor(block_ids, dtype=torch.int64, device=device)
+        tensor, upload_stream, uploaded = cached
+        if upload_stream != stream:
+            stream.wait_event(uploaded)
+        return tensor
+    tensor = torch.tensor(block_ids, dtype=torch.int64).pin_memory().to(device, non_blocking=True)
+    uploaded = backend.Event()
+    uploaded.record(stream)
     with _block_ids_cache_lock:
         if len(_block_ids_cache) >= _BLOCK_IDS_CACHE_LIMIT:
             _block_ids_cache.pop(next(iter(_block_ids_cache)))
-        _block_ids_cache[key] = tensor
+        _block_ids_cache[key] = (tensor, stream, uploaded)
     return tensor
 
 
