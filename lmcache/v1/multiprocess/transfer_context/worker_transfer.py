@@ -92,6 +92,9 @@ logger = init_logger(__name__)
 # ``lmcache_driven``); ``auto`` defers to the device spec's declared
 # default (:meth:`DeviceSpec.default_mp_transfer_mode`).
 ENV_MP_TRANSFER_MODE = "LMCACHE_MP_TRANSFER_MODE"
+# "0" makes every in-place SHM retrieve decode wait for its own GPU work
+# instead of enqueueing all groups and waiting once.
+ENV_RETRIEVE_NONBLOCKING_DECODE = "LMCACHE_MP_RETRIEVE_NONBLOCKING_DECODE"
 
 
 # Helper functions
@@ -2064,6 +2067,7 @@ class EngineDrivenTransferContext(TransferContext):
         chunks: list[torch.Tensor],
         first_chunk: int,
         skip_first_n_tokens: int,
+        nonblocking: bool = False,
     ) -> None:
         """Dequantize a group's chunks straight into its paged KV blocks.
 
@@ -2075,11 +2079,17 @@ class EngineDrivenTransferContext(TransferContext):
             first_chunk: Chunk position of ``chunks[0]``.
             skip_first_n_tokens: Block-aligned prefix of the request that already
                 holds valid KV; blocks inside it are left untouched.
+            nonblocking: Only enqueue the work on the current stream; the blocks
+                are written once that stream gets there and ``chunks`` must stay
+                valid until then (see
+                ``KVWeaveCodec.supports_nonblocking_paged_decode``).
         """
         state = self._group_states[gid]
         source = self._check_paged_source(state, kv_caches)
         codec = self._kvweave_codec
         assert codec is not None
+        # Only passed when set, so the blocking call is unchanged for any codec.
+        async_kwargs = {"nonblocking": True} if nonblocking else {}
         tokens_per_block = self._chunk_tokens // state.blocks_in_chunk
         if skip_first_n_tokens % tokens_per_block:
             logger.error(
@@ -2121,6 +2131,7 @@ class EngineDrivenTransferContext(TransferContext):
                         source.page_stride_bytes,
                         layout,
                         skip_blocks,
+                        **async_kwargs,
                     )
                 else:
                     # The payload holds only the trailing window blocks, so the
@@ -2141,6 +2152,7 @@ class EngineDrivenTransferContext(TransferContext):
                         source.dtype,
                         source.hidden,
                         **state.plan.codec_layer_kwargs(),
+                        **async_kwargs,
                     )
 
     def _encode_quantized_groups(
@@ -2390,6 +2402,7 @@ class EngineDrivenTransferContext(TransferContext):
         chunks: list[torch.Tensor],
         first_chunk: int,
         skip_first_n_tokens: int,
+        nonblocking: bool = False,
     ) -> None:
         """Put one group's retrieved chunks back into paged KV.
 
@@ -2397,11 +2410,16 @@ class EngineDrivenTransferContext(TransferContext):
         blocks; any other group is decoded (when quantized) and scattered. Both
         transports use this, so a payload is handled the same wherever it came
         from.
+
+        Args:
+            nonblocking: Only enqueue an in-place decode (see
+                :meth:`_decode_paged_group`); the caller synchronizes the device
+                before ``chunks`` is released. Ignored on the scatter route.
         """
         if self._group_states[gid].retrieve_route is RetrieveRoute.PAGED:
             self._decode_paged_group(
                 kv_caches, gid, group_block_ids, chunks, first_chunk,
-                skip_first_n_tokens,
+                skip_first_n_tokens, nonblocking=nonblocking,
             )
             return
         self._scatter_group(
@@ -2504,6 +2522,29 @@ class EngineDrivenTransferContext(TransferContext):
         future.set_result(ok)
         return future
 
+    def _nonblocking_decode(self, gid: int) -> bool:
+        """Whether group ``gid``'s SHM retrieve decode may only enqueue its work.
+
+        The SHM slots stay reserved until :meth:`_submit_retrieve_multigroup`
+        has synchronized the device, so every in-place decode can be enqueued
+        and the device waited for once instead of once per group.
+        """
+        if os.environ.get(ENV_RETRIEVE_NONBLOCKING_DECODE, "1").strip() == "0":
+            return False
+        state = self._group_states[gid]
+        codec = self._kvweave_codec
+        if (
+            codec is None
+            or not state.quantized
+            or state.retrieve_route is not RetrieveRoute.PAGED
+        ):
+            return False
+        supports = getattr(codec, "supports_nonblocking_paged_decode", None)
+        if supports is None:
+            return False
+        mamba_options = state.plan.mamba_options if state.plan is not None else None
+        return bool(supports(mamba_options))
+
     def _submit_retrieve_multigroup(
         self,
         ctx: "EngineDrivenContext",
@@ -2548,6 +2589,7 @@ class EngineDrivenTransferContext(TransferContext):
                     self._restore_group(
                         kv_caches, gid, block_ids[gid], src_g, first,
                         skip_first_n_tokens,
+                        nonblocking=self._nonblocking_decode(gid),
                     )
             except (RuntimeError, ValueError, TypeError, IndexError):
                 logger.exception("Failed to scatter retrieved CPU context chunks")
