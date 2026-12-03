@@ -314,6 +314,36 @@ class _KVWeaveCodec:
         names = ("kvweave_serialize_fused_paged_direct", "kvweave_serialize_mamba_state_paged")
         return all("nonblocking" in (getattr(getattr(self.native, n, None), "__doc__", None) or "") for n in names)
 
+    def supports_nonblocking_paged_decode(self, mamba_options: MambaCodecOptions | None = None) -> bool:
+        """Whether the paged decoders can enqueue their work without waiting for it.
+
+        With ``nonblocking=True`` :meth:`deserialize_fused_paged` and
+        :meth:`deserialize_mamba_paged` return once the q upload, the scale
+        upload and the dequantize kernel are enqueued on the current stream;
+        the paged KV is written once that stream gets there, and ``src`` must
+        stay valid (and unmodified) until then. Needs a native module with the
+        ``nonblocking`` option; not available for the spectral (svd) ssm codec.
+
+        Args:
+            mamba_options: The Mamba group's options, or ``None`` for attention.
+        """
+        if mamba_options is not None and mamba_options.ssm_codec == "svd":
+            return False
+        names = ("kvweave_dequantize_fused_paged_direct", "kvweave_dequantize_mamba_state_paged")
+        return all("nonblocking" in (getattr(getattr(self.native, n, None), "__doc__", None) or "") for n in names)
+
+    @staticmethod
+    def _decode_async_kwargs(src: torch.Tensor, nonblocking: bool) -> dict[str, bool]:
+        """``{"nonblocking": True}`` when asked for and ``src`` can back an async upload.
+
+        The native side DMAs q straight from ``src``'s memory, so ``src`` has to be
+        a contiguous CPU tensor (e.g. an SHM slot); anything else would be parsed
+        from a temporary copy that is gone before the upload runs.
+        """
+        if nonblocking and src.device.type == "cpu" and src.is_contiguous():
+            return {"nonblocking": True}
+        return {}
+
     def supports_paged_fused_decode(self, hidden: int, tokens: int | None = None) -> bool:
         """Whether a fused-K/V payload can be dequantized straight into paged KV.
 
@@ -392,6 +422,7 @@ class _KVWeaveCodec:
         dtype: torch.dtype,
         hidden: int,
         attention_layer_ids: Sequence[int] | None = None,
+        nonblocking: bool = False,
     ) -> None:
         """Decode a fused-K/V payload straight into paged KV.
 
@@ -407,6 +438,9 @@ class _KVWeaveCodec:
             hidden: Fused content width (``num_heads * 2 * head_size``).
             attention_layer_ids: Decoder layer index of each layer of the chunk; needed (and only used) for payloads
                 encoded with a kvbundle.
+            nonblocking: Only enqueue the work on the current stream; see
+                :meth:`supports_nonblocking_paged_decode`. Ignored unless ``src``
+                is a contiguous CPU tensor.
 
         Raises:
             ValueError: If the payload is not decodable in place for this
@@ -448,7 +482,7 @@ class _KVWeaveCodec:
             block_stride_elems, num_blocks, skip_blocks, dtype, parsed["qbit"],
             parsed["head_num"], parsed["head_dim"],
             rh=parsed["rh"], asym=parsed["asym"], signs=signs, perm=perm,
-            **self._paged_scaling_kwargs(), **extra,
+            **self._paged_scaling_kwargs(), **extra, **self._decode_async_kwargs(src, nonblocking),
         )
 
     def _paged_scaling_kwargs(self) -> dict[str, str]:
@@ -739,6 +773,7 @@ class _KVWeaveCodec:
         page_stride_bytes: int,
         mamba_layout: tuple[MambaSubStateWireLayout, MambaSubStateWireLayout],
         skip_blocks: int,
+        nonblocking: bool = False,
     ) -> None:
         """Decode a Mamba payload straight into paged KV pages.
 
@@ -754,11 +789,15 @@ class _KVWeaveCodec:
             page_stride_bytes: Bytes between consecutive pages.
             mamba_layout: ``(conv, ssm)`` byte layout inside one page.
             skip_blocks: Leading blocks of the chunk to leave untouched.
+            nonblocking: Only enqueue the work on the current stream; see
+                :meth:`supports_nonblocking_paged_decode`. Ignored unless ``src``
+                is a contiguous CPU tensor; the svd ssm sub-state still waits.
 
         Raises:
             ValueError: If the payload cannot be decoded in place (a sub-state is
                 not quantized, or its header does not match the destination).
         """
+        async_kwargs = self._decode_async_kwargs(src, nonblocking)
         if src.device.type == "cpu":
             # Parse in place: slicing a memoryview of the (SHM) tensor copies nothing, whereas
             # _tensor_bytes() would first copy the whole payload.
@@ -796,6 +835,7 @@ class _KVWeaveCodec:
                 int(np.prod(tail[:-1])), skip_blocks, p["output_dtype"], p["qbit"],
                 p["blocks_num"], p["head_num"], p["head_dim"],
                 asym=p["asym"], scaling_method=p["scaling_method"],
+                **async_kwargs,
             )
 
         segment_start = 0
