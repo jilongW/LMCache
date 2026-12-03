@@ -37,6 +37,9 @@ from lmcache.v1.multiprocess.custom_types import (
 from lmcache.v1.multiprocess.futures import MessagingStream
 from lmcache.v1.multiprocess.group_view import EngineGroupInfo
 from lmcache.v1.multiprocess.token_codec import pack_token_ids
+from lmcache.v1.multiprocess.transfer_context.worker_transfer import (
+    ENV_MP_TRANSFER_MODE,
+)
 from lmcache.v1.multiprocess.transport.base import RequestClient
 from lmcache.v1.platform.ipc_policy import (
     is_isolated_ipc,
@@ -52,6 +55,18 @@ from tests.v1.mp_scheduler_adapter_test_utils import (
     make_scheduler_adapter,
     ready_future,
 )
+
+
+@pytest.fixture(autouse=True)
+def _default_transfer_mode(monkeypatch):
+    """Run every test with the platform-default transfer mode.
+
+    The register tests rely on the platform-default transfer context; an
+    ``LMCACHE_MP_TRANSFER_MODE=engine_driven`` exported by the developer's
+    shell would otherwise route them through the engine-driven context, which
+    then fails on the fake (empty) KV caches.
+    """
+    monkeypatch.delenv(ENV_MP_TRANSFER_MODE, raising=False)
 
 
 class FakeMQClient:
