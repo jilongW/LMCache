@@ -595,6 +595,96 @@ def test_paged_retrieve_without_a_skip_decodes_every_chunk(monkeypatch, quant_en
     assert [call["skip"] for call in codec.decodes] == [0, 0]
 
 
+class _NonblockingPagedCodec(_RecordingPagedCodec):
+    """Paged codec stand-in whose decoders accept ``nonblocking``."""
+
+    def __init__(self, events: list[str]):
+        super().__init__(True)
+        self.events = events
+
+    def supports_nonblocking_paged_decode(self, mamba_options=None):
+        return True
+
+    def deserialize_fused_paged(
+        self, src, layer_ptrs, block_ids, block_size, stride, num_blocks, skip, dtype,
+        hidden, nonblocking=False,
+    ):
+        self.decodes.append({"ids": block_ids.tolist(), "nonblocking": nonblocking})
+        self.events.append(f"decode(nonblocking={nonblocking})")
+
+
+def _nonblocking_retrieve(monkeypatch):
+    """Store then retrieve two chunks; return the decode / sync / commit order."""
+    # First Party
+    from lmcache.v1.client import worker_transfer
+
+    context, fake, block_ids, kv_caches, _ = _paged_setup(monkeypatch)
+    events: list[str] = []
+    codec = _NonblockingPagedCodec(events)
+    context._kvweave_codec = codec
+    context.submit_store(
+        "r", MagicMock(), kv_caches, block_ids, None, BLOCKS_IN_CHUNK
+    ).result()
+    monkeypatch.setattr(
+        worker_transfer, "synchronize_device", lambda device: events.append("sync")
+    )
+    commit = fake.commit_retrieve
+
+    def _commit(*args, **kwargs):
+        events.append("commit")
+        return commit(*args, **kwargs)
+
+    monkeypatch.setattr(fake, "commit_retrieve", _commit)
+    ok = context.submit_retrieve(
+        "r", MagicMock(), kv_caches, block_ids, None, BLOCKS_IN_CHUNK
+    ).result()
+    return ok, events
+
+
+def test_paged_retrieve_enqueues_every_decode_and_synchronizes_once(
+    monkeypatch, quant_env
+):
+    """Every in-place decode only enqueues; the device is waited for once,
+    before the SHM slots are committed back to the server."""
+    ok, events = _nonblocking_retrieve(monkeypatch)
+
+    assert ok
+    assert events == [
+        "decode(nonblocking=True)",
+        "decode(nonblocking=True)",
+        "sync",
+        "commit",
+    ]
+
+
+def test_paged_retrieve_nonblocking_decode_can_be_turned_off(monkeypatch, quant_env):
+    """``LMCACHE_MP_RETRIEVE_NONBLOCKING_DECODE=0`` restores the blocking decodes."""
+    monkeypatch.setenv("LMCACHE_MP_RETRIEVE_NONBLOCKING_DECODE", "0")
+    ok, events = _nonblocking_retrieve(monkeypatch)
+
+    assert ok
+    assert events == [
+        "decode(nonblocking=False)",
+        "decode(nonblocking=False)",
+        "sync",
+        "commit",
+    ]
+
+
+def test_paged_retrieve_without_nonblocking_support_blocks(monkeypatch, quant_env):
+    """A codec without the nonblocking decoders is called exactly as before."""
+    context, _, block_ids, kv_caches, codec = _paged_setup(monkeypatch)
+    context.submit_store(
+        "r", MagicMock(), kv_caches, block_ids, None, BLOCKS_IN_CHUNK
+    ).result()
+
+    assert not context._nonblocking_decode(0)
+    assert context.submit_retrieve(
+        "r", MagicMock(), kv_caches, block_ids, None, BLOCKS_IN_CHUNK
+    ).result()
+    assert len(codec.decodes) == 2
+
+
 def test_paged_store_refuses_stale_pointers(monkeypatch, quant_env):
     """If the engine reallocated its KV tensors, the cached device pointers would
     read freed memory: fail loudly instead."""
