@@ -2010,9 +2010,7 @@ class LMCacheMPWorkerAdapter:
                 cache_salt=salt,
                 request_configs=request_configs,
             )
-            transfer_ctx.prefetch_store(
-                request_id, key, self._block_ids_per_group(op)
-            )
+            transfer_ctx.prefetch_store(request_id, key, self._block_ids_per_group(op))
 
     @_lmcache_nvtx_annotate
     def batched_submit_retrieve_requests(

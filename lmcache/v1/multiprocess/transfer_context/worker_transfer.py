@@ -543,7 +543,7 @@ class TransferContext(ABC):
             RuntimeError: If register() was not called first.
         """
 
-    def prefetch_store(
+    def prefetch_store(  # noqa: B027 - optional hook, a no-op by default
         self, request_id: str, key: Any, block_ids: list[list[int]]
     ) -> None:
         """Announce a store this step will submit, before the forward runs.
