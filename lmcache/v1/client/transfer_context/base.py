@@ -388,6 +388,54 @@ def compute_kv_layout(
     )
 
 
+def _validate_raw_transfer(
+    buffers: list[torch.Tensor],
+    expected_numel: int,
+    expected_dtype: torch.dtype,
+    block_ids: list[int],
+    num_blocks: int,
+) -> None:
+    """Check raw-pointer transfer extents before any device work is queued.
+
+    The block transfer kernels take host and device addresses, so a buffer that
+    is smaller than the layout implies, lives on a device, is not contiguous or
+    has another element type is read or written out of bounds instead of raising.
+    Block ids outside the paged tensors' range would address memory past them.
+
+    Args:
+        buffers: The CPU chunk buffers about to be gathered into or scattered from.
+        expected_numel: Elements one buffer must hold.
+        expected_dtype: Element type one buffer must have.
+        block_ids: The block ids the transfer will touch.
+        num_blocks: Blocks per paged KV tensor (valid ids are ``[0, num_blocks)``).
+
+    Raises:
+        ValueError: If a buffer is not contiguous CPU storage of the expected
+            size and type, or a block id is out of range.
+    """
+    for i, buffer in enumerate(buffers):
+        if (
+            buffer.device.type != "cpu"
+            or not buffer.is_contiguous()
+            or buffer.dtype != expected_dtype
+            or buffer.numel() != expected_numel
+        ):
+            raise ValueError(
+                f"Raw transfer buffer {i} must be contiguous CPU storage with "
+                f"{expected_numel} elements of {expected_dtype} "
+                f"({expected_numel * expected_dtype.itemsize} bytes); got "
+                f"shape={tuple(buffer.shape)}, dtype={buffer.dtype}, "
+                f"device={buffer.device}, contiguous={buffer.is_contiguous()}, "
+                f"bytes={buffer.numel() * buffer.element_size()}"
+            )
+    for i, block_id in enumerate(block_ids):
+        if block_id < 0 or block_id >= num_blocks:
+            raise ValueError(
+                f"Raw transfer block ID {block_id} at index {i} is outside "
+                f"[0, {num_blocks})"
+            )
+
+
 def gather_paged_kv_to_cpu(
     kv_caches: dict[str, torch.Tensor],
     block_ids: list[int],
@@ -544,6 +592,17 @@ def gather_paged_kv_to_cpu(
         # bpw == blocks_per_chunk), matching downsample_and_stage_block_ids.
         selected_block_ids.extend(chunk[-bpw:])
 
+    _validate_raw_transfer(
+        chunks,
+        get_kv_size(normalized, engine_kv_format)
+        * num_layers
+        * window_tokens
+        * content_size,
+        get_dtype(normalized, engine_kv_format),
+        selected_block_ids,
+        num_blocks,
+    )
+
     if selected_block_ids:
         if accepts_tensor:
             # Python fallback: accepts tensor list directly for all params.
@@ -635,7 +694,11 @@ def scatter_cpu_to_paged_kv(
     from lmcache.v1.common.utils import (
         get_block_size,
         get_device,
+        get_dtype,
+        get_head_size,
+        get_kv_size,
         get_num_blocks,
+        get_num_heads,
         get_num_layers,
         make_page_buffer_shape_desc,
         normalize_kv_and_discover_format,
@@ -720,6 +783,18 @@ def scatter_cpu_to_paged_kv(
 
     if not selected_block_ids:
         return
+
+    _validate_raw_transfer(
+        chunks,
+        get_kv_size(normalized, engine_kv_format)
+        * num_layers
+        * window_tokens
+        * get_num_heads(normalized, engine_kv_format)
+        * get_head_size(normalized, engine_kv_format),
+        get_dtype(normalized, engine_kv_format),
+        selected_block_ids,
+        num_blocks,
+    )
 
     if accepts_tensor:
         # Python fallback: accepts tensor list directly for all params.
