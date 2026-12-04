@@ -822,9 +822,9 @@ def test_register_kv_caches_exports_the_kv_cache_dtype_before_registering(
         "export_kv_cache_dtype",
         lambda: order.append("export"),
     )
-    req_client.register_kv_cache.side_effect = lambda *a, **k: order.append(
-        "register"
-    ) or MagicMock()
+    req_client.register_kv_cache.side_effect = lambda *a, **k: (
+        order.append("register") or MagicMock()
+    )
     fake_tensor = MagicMock()
     fake_tensor.device.type = "cuda"
 

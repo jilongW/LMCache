@@ -714,8 +714,8 @@ def _eager_context(
 ) -> tuple[AsyncEngineDrivenTransferContext, _CountingGuardShm, list[Any]]:
     """Async context with two quantized, paged-route groups over a fake SHM."""
     # First Party
-    from lmcache.v1.distributed.api import MemoryLayoutDesc
     from lmcache.v1.client.transfer_context.kvweave_route import StoreRoute
+    from lmcache.v1.distributed.api import MemoryLayoutDesc
 
     monkeypatch.setattr(async_engine_driven, "torch_dev", _FakeTorchDev(encode_gate))
     ctx = AsyncEngineDrivenTransferContext(1, MagicMock(), commit_workers=2)
@@ -741,7 +741,9 @@ def _eager_context(
     ctx._engine_driven_context = shm  # type: ignore[assignment]
     encodes: list[Any] = []
 
-    def _encode(plan: Any, _kv: object, _ids: object, nonblocking: bool = False) -> None:
+    def _encode(
+        plan: Any, _kv: object, _ids: object, nonblocking: bool = False
+    ) -> None:
         encodes.append((plan.gid, nonblocking, threading.current_thread()))
         plan.encoded = True
 
@@ -759,7 +761,9 @@ def test_eager_store_enqueues_on_the_forward_thread_and_commits_after_the_event(
     ctx, shm, encodes = _eager_context(monkeypatch, encode_gate)
     kv = {"layer_0": torch.zeros(1), "layer_1": torch.zeros(1)}
 
-    future = ctx.submit_store("r1", object(), kv, [[5], [6]], _FakeEvent(encode_gate), 1)
+    future = ctx.submit_store(
+        "r1", object(), kv, [[5], [6]], _FakeEvent(encode_gate), 1
+    )
 
     me = threading.current_thread()
     assert [(gid, nb, th) for gid, nb, th in encodes] == [(0, True, me), (1, True, me)]
@@ -781,7 +785,9 @@ def test_eager_store_flush_waits_for_the_encode_event(
     encode_gate = threading.Event()
     ctx, _, _ = _eager_context(monkeypatch, encode_gate)
     kv = {"layer_0": torch.zeros(1), "layer_1": torch.zeros(1)}
-    future = ctx.submit_store("r1", object(), kv, [[5], [6]], _FakeEvent(encode_gate), 1)
+    future = ctx.submit_store(
+        "r1", object(), kv, [[5], [6]], _FakeEvent(encode_gate), 1
+    )
 
     flushed = threading.Event()
     t = threading.Thread(

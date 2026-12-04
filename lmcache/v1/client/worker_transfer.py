@@ -1480,8 +1480,7 @@ class EngineDrivenTransferContext(TransferContext):
         if group_kind(plan) is GroupKind.MAMBA and plan.mamba_options is not None:
             o = plan.mamba_options
             conv = (
-                f"q{o.conv_qbit} {o.conv_scaling_method} "
-                f"asym={int(o.asym)}"
+                f"q{o.conv_qbit} {o.conv_scaling_method} asym={int(o.asym)}"
                 if o.conv_quant_enabled
                 else "raw"
             )
@@ -1494,10 +1493,7 @@ class EngineDrivenTransferContext(TransferContext):
                     f"r_max={svd.r_max} weights={svd.weights}"
                 )
             else:
-                ssm = (
-                    f"q{o.ssm_qbit} {o.ssm_scaling_method} "
-                    f"asym={int(o.asym)}"
-                )
+                ssm = f"q{o.ssm_qbit} {o.ssm_scaling_method} asym={int(o.asym)}"
             return f"conv=[{conv}] ssm=[{ssm}]"
         return (
             f"q{codec.qbit} {codec.scaling_method} rh={int(codec.rh)} "
@@ -1560,10 +1556,7 @@ class EngineDrivenTransferContext(TransferContext):
                 codec=codec,
             )
             state = group_states[gid]
-            if (
-                plan.mamba_options is not None
-                and plan.mamba_options.ssm_codec == "svd"
-            ):
+            if plan.mamba_options is not None and plan.mamba_options.ssm_codec == "svd":
                 # The spectral codec's weight tables are indexed by the layer's
                 # rank among the linear-attention layers.
                 from kvweave.gdn.layers import linear_layer_ordinals
@@ -2473,8 +2466,13 @@ class EngineDrivenTransferContext(TransferContext):
         """
         if self._group_states[gid].retrieve_route is RetrieveRoute.PAGED:
             self._decode_paged_group(
-                kv_caches, gid, group_block_ids, chunks, first_chunk,
-                skip_first_n_tokens, nonblocking=nonblocking,
+                kv_caches,
+                gid,
+                group_block_ids,
+                chunks,
+                first_chunk,
+                skip_first_n_tokens,
+                nonblocking=nonblocking,
             )
             return
         self._scatter_group(
@@ -2568,7 +2566,11 @@ class EngineDrivenTransferContext(TransferContext):
                     zip(groups, windows, strict=True)
                 ):
                     self._restore_group(
-                        kv_caches, gid, block_ids[gid], chunks, first,
+                        kv_caches,
+                        gid,
+                        block_ids[gid],
+                        chunks,
+                        first,
                         skip_first_n_tokens,
                     )
             except (RuntimeError, ValueError, TypeError, IndexError):
@@ -2644,7 +2646,11 @@ class EngineDrivenTransferContext(TransferContext):
                     zip(per_group, windows, strict=True)
                 ):
                     self._restore_group(
-                        kv_caches, gid, block_ids[gid], src_g, first,
+                        kv_caches,
+                        gid,
+                        block_ids[gid],
+                        src_g,
+                        first,
                         skip_first_n_tokens,
                         nonblocking=self._nonblocking_decode(gid),
                     )

@@ -167,9 +167,7 @@ def test_register_asks_for_scratch_when_a_quantized_group_is_staged(
     assert sent[0].needs_scratch is True
 
 
-def test_register_asks_for_no_scratch_when_every_group_is_paged(
-    monkeypatch, quant_env
-):
+def test_register_asks_for_no_scratch_when_every_group_is_paged(monkeypatch, quant_env):
     # First Party
     from lmcache.v1.client.transfer_context.kvweave_route import StoreRoute
 
@@ -221,9 +219,7 @@ def test_register_raises_when_the_server_rejects_quantization(monkeypatch, quant
         _register(monkeypatch, response=rejection)
 
 
-def test_register_accepts_inline_transport_for_quantized_groups(
-    monkeypatch, quant_env
-):
+def test_register_accepts_inline_transport_for_quantized_groups(monkeypatch, quant_env):
     """Inline transport carries the quantized payload too (in slots of the
     registered quantized size), so registering over it is fine."""
     inline = MagicMock(spec=EngineDrivenContextInline)
@@ -366,16 +362,15 @@ def test_quantized_group_gathers_into_scratch_and_releases_it(monkeypatch, quant
     (out,) = outs
     assert out is not None and len(out) == NUM_CHUNKS
     arena_ptr = fake.arena.data_ptr()
-    assert all(
-        arena_ptr <= t.data_ptr() < arena_ptr + fake.scratch_bytes for t in out
-    )
+    assert all(arena_ptr <= t.data_ptr() < arena_ptr + fake.scratch_bytes for t in out)
     # ... and the scratch is back once the store committed.
     assert fake.fully_free()
 
 
 def test_full_scratch_falls_back_to_plain_gather_buffers(monkeypatch, quant_env):
     context, fake, block_ids = _store_roundtrip_setup(
-        monkeypatch, scratch_bytes=_raw_chunk_bytes()  # one chunk, two needed
+        monkeypatch,
+        scratch_bytes=_raw_chunk_bytes(),  # one chunk, two needed
     )
     outs = _spy_gather(monkeypatch)
     kv_caches = _kv_caches()
@@ -488,7 +483,16 @@ class _RecordingPagedCodec:
         return int(out.numel())
 
     def deserialize_fused_paged(
-        self, src, layer_ptrs, block_ids, block_size, stride, num_blocks, skip, dtype, hidden
+        self,
+        src,
+        layer_ptrs,
+        block_ids,
+        block_size,
+        stride,
+        num_blocks,
+        skip,
+        dtype,
+        hidden,
     ):
         self.decodes.append({"ids": block_ids.tolist(), "skip": skip, "src": src})
 
@@ -606,8 +610,17 @@ class _NonblockingPagedCodec(_RecordingPagedCodec):
         return True
 
     def deserialize_fused_paged(
-        self, src, layer_ptrs, block_ids, block_size, stride, num_blocks, skip, dtype,
-        hidden, nonblocking=False,
+        self,
+        src,
+        layer_ptrs,
+        block_ids,
+        block_size,
+        stride,
+        num_blocks,
+        skip,
+        dtype,
+        hidden,
+        nonblocking=False,
     ):
         self.decodes.append({"ids": block_ids.tolist(), "nonblocking": nonblocking})
         self.events.append(f"decode(nonblocking={nonblocking})")
@@ -702,7 +715,9 @@ def test_paged_store_refuses_stale_pointers(monkeypatch, quant_env):
 
 def test_paged_store_rejects_out_of_range_block_ids(monkeypatch, quant_env):
     context, fake, _, kv_caches, codec = _paged_setup(monkeypatch)
-    bad = [list(range(NUM_BLOCKS - BLOCKS_IN_CHUNK + 4, NUM_BLOCKS + 4 + BLOCKS_IN_CHUNK))]
+    bad = [
+        list(range(NUM_BLOCKS - BLOCKS_IN_CHUNK + 4, NUM_BLOCKS + 4 + BLOCKS_IN_CHUNK))
+    ]
 
     with pytest.raises(ValueError, match="outside"):
         context.submit_store("r", MagicMock(), kv_caches, bad, None, BLOCKS_IN_CHUNK)
@@ -813,9 +828,7 @@ def test_sliding_window_paged_retrieve_skips_inside_the_window(monkeypatch, quan
     assert codec.decodes[0]["ids"] == ids[BLOCKS_IN_CHUNK - 4 : BLOCKS_IN_CHUNK]
 
 
-def test_routes_stay_staged_when_the_codec_rejects_the_geometry(
-    monkeypatch, quant_env
-):
+def test_routes_stay_staged_when_the_codec_rejects_the_geometry(monkeypatch, quant_env):
     # First Party
     from lmcache.v1.client.transfer_context.kvweave_route import (
         RetrieveRoute,
@@ -900,8 +913,13 @@ class _RecordingMambaCodec(_RecordingPagedCodec):
         self, layer_ptrs, block_ids, num_blocks, page_stride, layout, options, out
     ):
         self.encodes.append(
-            {"ids": block_ids.tolist(), "stride": page_stride, "layout": layout,
-             "options": options, "out": out}
+            {
+                "ids": block_ids.tolist(),
+                "stride": page_stride,
+                "layout": layout,
+                "options": options,
+                "out": out,
+            }
         )
         return int(out.numel())
 
@@ -909,8 +927,13 @@ class _RecordingMambaCodec(_RecordingPagedCodec):
         self, src, layer_ptrs, block_ids, num_blocks, page_stride, layout, skip
     ):
         self.decodes.append(
-            {"ids": block_ids.tolist(), "skip": skip, "stride": page_stride,
-             "layout": layout, "src": src}
+            {
+                "ids": block_ids.tolist(),
+                "skip": skip,
+                "stride": page_stride,
+                "layout": layout,
+                "src": src,
+            }
         )
 
 
@@ -1027,9 +1050,7 @@ def _mamba_route_state(monkeypatch, codec, source, layout=None):
     context, _, _, kv_caches, _, _ = _mamba_setup(monkeypatch)
     (state,) = context._group_states
     if layout is not None:
-        info = msgspec.structs.replace(
-            state.plan.group_info, mamba_real_layout=layout
-        )
+        info = msgspec.structs.replace(state.plan.group_info, mamba_real_layout=layout)
         state.plan = dataclasses.replace(state.plan, group_info=info)
     state.paged_source = None
     monkeypatch.setattr(
@@ -1076,9 +1097,15 @@ def test_mamba_group_stays_staged_when_in_place_is_not_possible(
     if case == "layout_overflows":
         conv, ssm = _mamba_layout()
         # ssm runs past the 512-byte page.
-        layout = (conv, type(ssm)(
-            byte_offset=400, byte_length=256, dtype_str=ssm.dtype_str, shape=ssm.shape
-        ))
+        layout = (
+            conv,
+            type(ssm)(
+                byte_offset=400,
+                byte_length=256,
+                dtype_str=ssm.dtype_str,
+                shape=ssm.shape,
+            ),
+        )
     context, state, kv_caches = _mamba_route_state(monkeypatch, codec, source, layout)
 
     context._plan_paged_routes(state, True, codec, kv_caches)
@@ -1122,7 +1149,9 @@ class _FakeInlineContext(EngineDrivenContextInline):
         self.committed = [(list(idx), [t.clone() for t in ts]) for idx, ts in chunks]
         return True
 
-    def prepare_retrieve_multigroup(self, key, instance_id, expected, first_chunks=None):
+    def prepare_retrieve_multigroup(
+        self, key, instance_id, expected, first_chunks=None
+    ):
         self.expected = list(expected)
         return [(list(idx), [t.clone() for t in ts]) for idx, ts in self.committed]
 
@@ -1204,13 +1233,17 @@ def test_inline_store_does_not_recycle_encoded_slots_into_the_staging_pool(
     try:
         # Reuse the registration helper's wiring on the async class.
         monkeypatch.setattr(
-            worker_transfer, "create_engine_driven_context", lambda *_a, **_k: MagicMock()
+            worker_transfer,
+            "create_engine_driven_context",
+            lambda *_a, **_k: MagicMock(),
         )
         future = MagicMock()
         future.result.return_value = RegisterEngineDrivenContextResponse(
             shm_name="lmcache_l1_pool_t", pool_size=1 << 20
         )
-        context._req_client.register_kv_cache_engine_driven_context.return_value = future
+        context._req_client.register_kv_cache_engine_driven_context.return_value = (
+            future
+        )
         context.register(
             kv_caches=_kv_caches(),
             model_name="m",
@@ -1228,9 +1261,7 @@ def test_inline_store_does_not_recycle_encoded_slots_into_the_staging_pool(
         ok = context.submit_store(
             "r", MagicMock(), _kv_caches(), block_ids, event, BLOCKS_IN_CHUNK
         ).result(timeout=30)
-        pooled = {
-            key: len(tensors) for key, tensors in context._staging_pool.items()
-        }
+        pooled = {key: len(tensors) for key, tensors in context._staging_pool.items()}
     finally:
         context.close()
 

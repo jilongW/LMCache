@@ -1099,9 +1099,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             connector_metadata, LMCacheMPConnectorMetadata
         ):
             return
-        store_metas = [
-            m for m in connector_metadata.requests if m.direction == "STORE"
-        ]
+        store_metas = [m for m in connector_metadata.requests if m.direction == "STORE"]
         if not store_metas:
             return
         worker_adapter = getattr(self, "worker_adapter", None)

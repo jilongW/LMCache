@@ -3245,9 +3245,7 @@ def test_register_without_scratch_budget_reports_none(
 ) -> None:
     module, _, _, _ = server_module_factory(chunk_size=16)
 
-    response = module.register_kv_cache_engine_driven_context(
-        _scratch_payload()
-    )
+    response = module.register_kv_cache_engine_driven_context(_scratch_payload())
 
     assert (response.scratch_shm_name, response.scratch_size) == ("", 0)
 

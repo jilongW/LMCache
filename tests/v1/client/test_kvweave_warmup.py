@@ -10,8 +10,6 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-# First Party
-from lmcache.v1.distributed.api import MemoryLayoutDesc
 from lmcache.v1.client import worker_transfer
 from lmcache.v1.client.transfer_context.kvweave_route import (
     RetrieveRoute,
@@ -20,6 +18,9 @@ from lmcache.v1.client.transfer_context.kvweave_route import (
 from lmcache.v1.client.worker_transfer import (
     EngineDrivenTransferContext,
 )
+
+# First Party
+from lmcache.v1.distributed.api import MemoryLayoutDesc
 
 
 def _context(
@@ -49,14 +50,22 @@ def _context(
     ctx._null_block_id = 0
     calls: list[Any] = []
 
-    def _encode(plan: Any, _kv: object, ids: list[int], nonblocking: bool = False) -> None:
+    def _encode(
+        plan: Any, _kv: object, ids: list[int], nonblocking: bool = False
+    ) -> None:
         if plan.gid == fail_gid:
             raise RuntimeError("boom")
         calls.append(("encode", plan.gid, list(ids), plan.out[0].shape))
         plan.out[0].fill_(7)
 
-    def _decode(_kv: object, gid: int, ids: list[int], chunks: list[torch.Tensor],
-                first: int, skip: int) -> None:
+    def _decode(
+        _kv: object,
+        gid: int,
+        ids: list[int],
+        chunks: list[torch.Tensor],
+        first: int,
+        skip: int,
+    ) -> None:
         calls.append(("decode", gid, list(ids), int(chunks[0][0]), first, skip))
 
     monkeypatch.setattr(ctx, "_encode_paged_group", _encode)

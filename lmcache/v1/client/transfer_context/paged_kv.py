@@ -137,9 +137,7 @@ def prepare_paged_fused_source(
         return None
     return PagedFusedSource(
         layer_ptrs=_layer_ptrs_tensor(
-            get_group_data_ptrs(
-                normalized, engine_kv_format, list(range(len(views)))
-            ),
+            get_group_data_ptrs(normalized, engine_kv_format, list(range(len(views)))),
             first.device,
         ),
         layer_key=tuple(int(t.data_ptr()) for t in tensors),
@@ -206,9 +204,7 @@ def prepare_paged_mamba_source(
         return None
     return PagedMambaSource(
         layer_ptrs=_layer_ptrs_tensor(
-            get_group_data_ptrs(
-                normalized, engine_kv_format, list(range(len(views)))
-            ),
+            get_group_data_ptrs(normalized, engine_kv_format, list(range(len(views)))),
             first.device,
         ),
         layer_key=tuple(int(t.data_ptr()) for t in tensors),
@@ -292,7 +288,11 @@ def paged_block_ids_tensor(block_ids: list[int], device: torch.device) -> torch.
         if upload_stream != stream:
             stream.wait_event(uploaded)
         return tensor
-    tensor = torch.tensor(block_ids, dtype=torch.int64).pin_memory().to(device, non_blocking=True)
+    tensor = (
+        torch.tensor(block_ids, dtype=torch.int64)
+        .pin_memory()
+        .to(device, non_blocking=True)
+    )
     uploaded = backend.Event()
     uploaded.record(stream)
     with _block_ids_cache_lock:
