@@ -139,6 +139,25 @@ def _register(monkeypatch, *, response=None, ctx=None):
     return context, sent
 
 
+def test_chunk_tokens_is_known_when_the_groups_are_planned(monkeypatch, quant_env):
+    # Route planning derives tokens per block from the chunk size; with it still
+    # 0 every fused attention group is rejected as "compressed blocks" and stays
+    # on the staged route.
+    seen: list[int] = []
+    original = EngineDrivenTransferContext._plan_kvweave_groups
+
+    def _spy(self, *args, **kwargs):
+        seen.append(self._chunk_tokens)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(EngineDrivenTransferContext, "_plan_kvweave_groups", _spy)
+
+    context, _ = _register(monkeypatch)
+
+    assert seen == [BLOCKS_IN_CHUNK * BLOCK_SIZE]
+    assert context._chunk_tokens == BLOCKS_IN_CHUNK * BLOCK_SIZE
+
+
 def test_register_asks_for_scratch_when_a_quantized_group_is_staged(
     monkeypatch, quant_env
 ):
