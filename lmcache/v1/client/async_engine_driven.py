@@ -586,7 +586,10 @@ class AsyncEngineDrivenTransferContext(EngineDrivenTransferContext):
                 engine_driven_context, key, [list(ids) for ids in block_ids]
             )
             self._early_prepares[request_id] = (
-                engine_driven_context, key, snapshot, future
+                engine_driven_context,
+                key,
+                snapshot,
+                future,
             )
         except Exception:
             # The store then prepares synchronously as before.
@@ -624,7 +627,9 @@ class AsyncEngineDrivenTransferContext(EngineDrivenTransferContext):
         )
         return None
 
-    def _store_eager_enqueue_ok(self, engine_driven_context: EngineDrivenContext) -> bool:
+    def _store_eager_enqueue_ok(
+        self, engine_driven_context: EngineDrivenContext
+    ) -> bool:
         """Whether a multi-group store can take the eager-enqueue path.
 
         That needs the SHM transport (the encode writes into the reserved slots)

@@ -8,10 +8,7 @@ from dataclasses import replace
 import pytest
 import torch
 
-# First Party
-from lmcache.v1.distributed.api import MemoryLayoutDesc
-from lmcache.v1.distributed.serde.kvweave.kvweave_config import AttentionPlaneLayout
-from lmcache.v1.common.group_view import EngineGroupInfo
+from lmcache.v1.client.transfer_context.kvweave_plan import GroupTransferPlan
 from lmcache.v1.client.transfer_context.kvweave_route import (
     GroupKind,
     QuantDevice,
@@ -21,7 +18,11 @@ from lmcache.v1.client.transfer_context.kvweave_route import (
     decide_store_route,
     group_kind,
 )
-from lmcache.v1.client.transfer_context.kvweave_plan import GroupTransferPlan
+from lmcache.v1.common.group_view import EngineGroupInfo
+
+# First Party
+from lmcache.v1.distributed.api import MemoryLayoutDesc
+from lmcache.v1.distributed.serde.kvweave.kvweave_config import AttentionPlaneLayout
 
 _SHAPE = torch.Size([2, 16, 64])
 
@@ -148,7 +149,9 @@ def test_retrieve_route_cpu_never_paged(paged_ok: bool) -> None:
 
 def test_group_kind_classification() -> None:
     assert group_kind(_plan(GroupKind.MAMBA, False)) is GroupKind.MAMBA
-    assert group_kind(_plan(GroupKind.FUSED_ATTENTION, True)) is GroupKind.FUSED_ATTENTION
+    assert (
+        group_kind(_plan(GroupKind.FUSED_ATTENTION, True)) is GroupKind.FUSED_ATTENTION
+    )
     assert group_kind(_plan(GroupKind.OTHER, True)) is GroupKind.OTHER
     unclassified = replace(_plan(GroupKind.OTHER, False), group_info=None)
     assert group_kind(unclassified) is GroupKind.OTHER

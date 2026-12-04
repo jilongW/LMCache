@@ -63,7 +63,9 @@ def _resolve_native(device: str):
     """
     if device == "xpu":
         if kvweave_quant_xpu is None:
-            raise RuntimeError("KVWeave native XPU quantization extension is unavailable")
+            raise RuntimeError(
+                "KVWeave native XPU quantization extension is unavailable"
+            )
         return kvweave_quant_xpu
     if kvweave_quant is None:
         raise RuntimeError("KVWeave native quantization extension is unavailable")
@@ -88,7 +90,7 @@ class MambaChunkSplit:
 
 _SVD_CODECS: dict = {}
 _SVD_CODECS_LOCK = threading.Lock()
-_SVD_LAST_OPTIONS: list = []   # options of the last codec built: decode (a static path without options) reuses their weights
+_SVD_LAST_OPTIONS: list = []  # options of the last codec built: decode (a static path without options) reuses their weights
 
 
 def _svd_codec(options):
@@ -106,8 +108,12 @@ def _svd_codec(options):
                 )
             _SVD_LAST_OPTIONS[:] = [options]
             codec = _SVD_CODECS[options] = xpu.XpuSpectralCodec.from_options(
-                options.weights, options.weights_path or None, options.budget_bits, options.r_max,
-                options.eps_abs, options.max_sweeps,
+                options.weights,
+                options.weights_path or None,
+                options.budget_bits,
+                options.r_max,
+                options.eps_abs,
+                options.max_sweeps,
             )
         return codec
 
@@ -164,9 +170,13 @@ class _KVWeaveCodec:
         if Bundle is None:
             raise RuntimeError("kvweave.kvbundle is unavailable")
         if not (self.rh and self.precond):
-            raise ValueError("a kvbundle (precond_path) needs rh and precond to be enabled")
+            raise ValueError(
+                "a kvbundle (precond_path) needs rh and precond to be enabled"
+            )
         if self.scaling_method not in ("per_token", "per_channel"):
-            raise ValueError(f"a kvbundle needs per_token or per_channel scaling, got {self.scaling_method!r}")
+            raise ValueError(
+                f"a kvbundle needs per_token or per_channel scaling, got {self.scaling_method!r}"
+            )
         if self.head_dim <= 0 or self.num_kv_heads <= 0:
             raise ValueError("a kvbundle needs the model's head_dim and num_kv_heads")
         bundle = Bundle.load(self._config.precond_path)
@@ -185,7 +195,9 @@ class _KVWeaveCodec:
             ValueError: Without a bundle, or if a layer id is outside the bundle.
         """
         if self._bundle is None:
-            raise ValueError("no kvbundle is configured (LMCACHE_MP_KVWEAVE_PRECOND_PATH)")
+            raise ValueError(
+                "no kvbundle is configured (LMCACHE_MP_KVWEAVE_PRECOND_PATH)"
+            )
         ids = tuple(int(i) for i in layer_ids)
         tables = self._bundle_tables.get(ids)
         if tables is None:
@@ -194,7 +206,11 @@ class _KVWeaveCodec:
                 if tables is None:
                     tables = self._bundle.fused_tables(ids, self.num_kv_heads)
                     if self.device == "xpu":
-                        tables = replace(tables, signs=tables.signs.to("xpu"), perm=tables.perm.to("xpu"))
+                        tables = replace(
+                            tables,
+                            signs=tables.signs.to("xpu"),
+                            perm=tables.perm.to("xpu"),
+                        )
                     self._bundle_tables[ids] = tables
         return tables
 
@@ -207,16 +223,31 @@ class _KVWeaveCodec:
         every call.
         """
         if self._bundle is None:
-            raise ValueError("the payload was encoded with a kvbundle; set LMCACHE_MP_KVWEAVE_PRECOND_PATH")
+            raise ValueError(
+                "the payload was encoded with a kvbundle; set LMCACHE_MP_KVWEAVE_PRECOND_PATH"
+            )
         if layer_ids is None:
-            raise ValueError("a kvbundle needs the decoder layer ids of the chunk's attention layers")
+            raise ValueError(
+                "a kvbundle needs the decoder layer ids of the chunk's attention layers"
+            )
         ids = tuple(int(i) for i in layer_ids)
         if len(ids) != layers:
-            raise ValueError(f"{layers} layers in the chunk but {len(ids)} attention layer ids")
-        if self._fused_head_num(hidden) != 2 * self.num_kv_heads or self._fused_head_dim(hidden) != self.head_dim:
-            raise ValueError(f"fused width {hidden} does not match the bundle's {self.num_kv_heads}x{self.head_dim} heads")
+            raise ValueError(
+                f"{layers} layers in the chunk but {len(ids)} attention layer ids"
+            )
+        if (
+            self._fused_head_num(hidden) != 2 * self.num_kv_heads
+            or self._fused_head_dim(hidden) != self.head_dim
+        ):
+            raise ValueError(
+                f"fused width {hidden} does not match the bundle's {self.num_kv_heads}x{self.head_dim} heads"
+            )
         tables = self.bundle_tables_for(ids)
-        return tables.signs, tables.perm, {"bundle_mode": tables.mode, "bundle_block": tables.block}
+        return (
+            tables.signs,
+            tables.perm,
+            {"bundle_mode": tables.mode, "bundle_block": tables.block},
+        )
 
     def supports_fp8_attention(self) -> bool:
         """Whether this codec can quantize an fp8 KV cache (fused-K/V attention).
@@ -249,7 +280,9 @@ class _KVWeaveCodec:
             and hasattr(self.native, "kvweave_serialize_fused_chunk_direct")
         )
 
-    def fused_quant_uses_direct(self, hidden: int, scaling_method: str | None = None) -> bool:
+    def fused_quant_uses_direct(
+        self, hidden: int, scaling_method: str | None = None
+    ) -> bool:
         """Whether ``serialize_fused_tensor`` takes the direct kernel for this
         hidden size, in which case the heads are never split on the host."""
         method = scaling_method or self.scaling_method
@@ -266,7 +299,10 @@ class _KVWeaveCodec:
         chunk's ``tokens`` (per_channel without RH), so the latter also needs the
         chunk's token count.
         """
-        if self.device != "xpu" or self.scaling_method not in {"per_token", "per_channel"}:
+        if self.device != "xpu" or self.scaling_method not in {
+            "per_token",
+            "per_channel",
+        }:
             return False
         head_num = self._fused_head_num(hidden)
         head_dim = self._fused_head_dim(hidden)
@@ -282,7 +318,9 @@ class _KVWeaveCodec:
             return False
         return bool(self.native.kvweave_fused_paged_supported(transform_len))
 
-    def supports_paged_fused_encode(self, hidden: int, tokens: int | None = None) -> bool:
+    def supports_paged_fused_encode(
+        self, hidden: int, tokens: int | None = None
+    ) -> bool:
         """Whether a fused-K/V chunk can be quantized straight from paged KV.
 
         The caller can then skip the gather: only the quantized payload is copied
@@ -296,7 +334,9 @@ class _KVWeaveCodec:
             and self._paged_fused_geometry_ok(hidden, tokens)
         )
 
-    def supports_nonblocking_paged_encode(self, mamba_options: MambaCodecOptions | None = None) -> bool:
+    def supports_nonblocking_paged_encode(
+        self, mamba_options: MambaCodecOptions | None = None
+    ) -> bool:
         """Whether the paged encoders can enqueue their work without waiting for it.
 
         With ``nonblocking=True`` :meth:`serialize_fused_paged` and
@@ -311,10 +351,19 @@ class _KVWeaveCodec:
         """
         if mamba_options is not None and mamba_options.ssm_codec == "svd":
             return False
-        names = ("kvweave_serialize_fused_paged_direct", "kvweave_serialize_mamba_state_paged")
-        return all("nonblocking" in (getattr(getattr(self.native, n, None), "__doc__", None) or "") for n in names)
+        names = (
+            "kvweave_serialize_fused_paged_direct",
+            "kvweave_serialize_mamba_state_paged",
+        )
+        return all(
+            "nonblocking"
+            in (getattr(getattr(self.native, n, None), "__doc__", None) or "")
+            for n in names
+        )
 
-    def supports_nonblocking_paged_decode(self, mamba_options: MambaCodecOptions | None = None) -> bool:
+    def supports_nonblocking_paged_decode(
+        self, mamba_options: MambaCodecOptions | None = None
+    ) -> bool:
         """Whether the paged decoders can enqueue their work without waiting for it.
 
         With ``nonblocking=True`` :meth:`deserialize_fused_paged` and
@@ -329,8 +378,15 @@ class _KVWeaveCodec:
         """
         if mamba_options is not None and mamba_options.ssm_codec == "svd":
             return False
-        names = ("kvweave_dequantize_fused_paged_direct", "kvweave_dequantize_mamba_state_paged")
-        return all("nonblocking" in (getattr(getattr(self.native, n, None), "__doc__", None) or "") for n in names)
+        names = (
+            "kvweave_dequantize_fused_paged_direct",
+            "kvweave_dequantize_mamba_state_paged",
+        )
+        return all(
+            "nonblocking"
+            in (getattr(getattr(self.native, n, None), "__doc__", None) or "")
+            for n in names
+        )
 
     @staticmethod
     def _decode_async_kwargs(src: torch.Tensor, nonblocking: bool) -> dict[str, bool]:
@@ -344,7 +400,9 @@ class _KVWeaveCodec:
             return {"nonblocking": True}
         return {}
 
-    def supports_paged_fused_decode(self, hidden: int, tokens: int | None = None) -> bool:
+    def supports_paged_fused_decode(
+        self, hidden: int, tokens: int | None = None
+    ) -> bool:
         """Whether a fused-K/V payload can be dequantized straight into paged KV.
 
         The caller can then skip the dense raw decode and the scatter.
@@ -395,7 +453,11 @@ class _KVWeaveCodec:
         dtype = self._kv_dtype(dtype)
         shape = (int(layer_ptrs.numel()), tokens, hidden)
         header, rh, asym, signs, perm, extra = self._fused_quant_params(
-            dtype, shape, self.scaling_method, per_head_scales=True, attention_layer_ids=attention_layer_ids
+            dtype,
+            shape,
+            self.scaling_method,
+            per_head_scales=True,
+            attention_layer_ids=attention_layer_ids,
         )
         head_num = self._fused_head_num(hidden)
         head_dim = self._fused_head_dim(hidden)
@@ -403,10 +465,23 @@ class _KVWeaveCodec:
             extra = {**extra, "nonblocking": True}
         return int(
             self.native.kvweave_serialize_fused_paged_direct(
-                layer_ptrs, block_ids, block_size, block_stride_elems, num_blocks,
-                dtype, header, self.qbit, head_num, head_dim,
-                rh=rh, asym=asym, signs=signs, perm=perm, out=out,
-                **self._paged_scaling_kwargs(), **extra,
+                layer_ptrs,
+                block_ids,
+                block_size,
+                block_stride_elems,
+                num_blocks,
+                dtype,
+                header,
+                self.qbit,
+                head_num,
+                head_dim,
+                rh=rh,
+                asym=asym,
+                signs=signs,
+                perm=perm,
+                out=out,
+                **self._paged_scaling_kwargs(),
+                **extra,
             )
         )
 
@@ -447,7 +522,9 @@ class _KVWeaveCodec:
                 destination (unsupported codec/shape, or a header that does not
                 match the paged geometry).
         """
-        if not self.supports_paged_fused_decode(hidden, int(block_ids.numel()) * block_size):
+        if not self.supports_paged_fused_decode(
+            hidden, int(block_ids.numel()) * block_size
+        ):
             raise ValueError("paged fused decode is not supported for this codec/shape")
         dtype = self._kv_dtype(dtype)
         payload = self._payload_u8(src)
@@ -471,18 +548,34 @@ class _KVWeaveCodec:
         signs = perm = None
         extra: dict[str, int] = {}
         if parsed["bundle"]:
-            signs, perm, extra = self._bundle_kwargs(attention_layer_ids, layers, hidden)
+            signs, perm, extra = self._bundle_kwargs(
+                attention_layer_ids, layers, hidden
+            )
         elif parsed["precond"]:
             transform_size = self._fused_rh_transform_size(
                 tokens, hidden, parsed["head_dim"], parsed["scaling"], True
             )
             signs, perm = self._config.precond_tensors(transform_size)
         self.native.kvweave_dequantize_fused_paged_direct(
-            q, parsed["scales"], layer_ptrs, block_ids, block_size,
-            block_stride_elems, num_blocks, skip_blocks, dtype, parsed["qbit"],
-            parsed["head_num"], parsed["head_dim"],
-            rh=parsed["rh"], asym=parsed["asym"], signs=signs, perm=perm,
-            **self._paged_scaling_kwargs(), **extra, **self._decode_async_kwargs(src, nonblocking),
+            q,
+            parsed["scales"],
+            layer_ptrs,
+            block_ids,
+            block_size,
+            block_stride_elems,
+            num_blocks,
+            skip_blocks,
+            dtype,
+            parsed["qbit"],
+            parsed["head_num"],
+            parsed["head_dim"],
+            rh=parsed["rh"],
+            asym=parsed["asym"],
+            signs=signs,
+            perm=perm,
+            **self._paged_scaling_kwargs(),
+            **extra,
+            **self._decode_async_kwargs(src, nonblocking),
         )
 
     def _paged_scaling_kwargs(self) -> dict[str, str]:
@@ -512,7 +605,9 @@ class _KVWeaveCodec:
         if (
             self.device != "xpu"
             or not hasattr(self.native, "kvweave_paged_state_supported")
-            or not (mamba_options.conv_quant_enabled and mamba_options.ssm_quant_enabled)
+            or not (
+                mamba_options.conv_quant_enabled and mamba_options.ssm_quant_enabled
+            )
             or (mamba_options.ssm_qbit == 16 and not svd)
         ):
             return False
@@ -520,10 +615,13 @@ class _KVWeaveCodec:
         if svd and (
             not hasattr(
                 self.native,
-                "spectral_decode_chunk_paged" if for_decode else "spectral_encode_chunk_paged",
+                "spectral_decode_chunk_paged"
+                if for_decode
+                else "spectral_encode_chunk_paged",
             )
             or tuple(ssm_layout.shape[1:]) != (128, 128)
-            or ssm_layout.byte_offset % KVWeaveCodecConfig.mamba_dtype(ssm_layout.dtype_str).itemsize
+            or ssm_layout.byte_offset
+            % KVWeaveCodecConfig.mamba_dtype(ssm_layout.dtype_str).itemsize
         ):
             return False
         split = mamba_options.conv_qkv_split
@@ -535,7 +633,11 @@ class _KVWeaveCodec:
                 mamba_options.conv_scaling_method,
                 (split.key_dim, split.key_dim, split.value_dim),
             ),
-            (ssm_layout, mamba_options.ssm_scaling_method, (int(ssm_layout.shape[-1]),)),
+            (
+                ssm_layout,
+                mamba_options.ssm_scaling_method,
+                (int(ssm_layout.shape[-1]),),
+            ),
         )
         for layout, method, widths in states:
             if svd and layout is ssm_layout:
@@ -547,7 +649,9 @@ class _KVWeaveCodec:
                 return False
             rows_per_page = int(np.prod(layout.shape[:-1]))
             for width in widths:
-                chunk_size = width if method == "per_token" else blocks_per_chunk * rows_per_page
+                chunk_size = (
+                    width if method == "per_token" else blocks_per_chunk * rows_per_page
+                )
                 if not self.native.kvweave_paged_state_supported(chunk_size):
                     return False
         return True
@@ -566,7 +670,9 @@ class _KVWeaveCodec:
         return (
             self.paged_direct_encode
             and hasattr(self.native, "kvweave_serialize_mamba_state_paged")
-            and self._paged_mamba_geometry_ok(mamba_layout, mamba_options, blocks_per_chunk)
+            and self._paged_mamba_geometry_ok(
+                mamba_layout, mamba_options, blocks_per_chunk
+            )
         )
 
     def supports_paged_mamba_decode(
@@ -625,7 +731,9 @@ class _KVWeaveCodec:
         """
         blocks = int(block_ids.numel())
         if not self.supports_paged_mamba_encode(mamba_layout, mamba_options, blocks):
-            raise ValueError("paged Mamba encode is not supported for this codec/layout")
+            raise ValueError(
+                "paged Mamba encode is not supported for this codec/layout"
+            )
         layers = int(layer_ptrs.numel())
         conv_layout, ssm_layout = mamba_layout
         conv_dtype = KVWeaveCodecConfig.mamba_dtype(conv_layout.dtype_str)
@@ -653,12 +761,27 @@ class _KVWeaveCodec:
                 shape, dtype, substate, scaling_method, mamba_options.asym, qbit
             )
             # Without ``dest`` the native call returns bytes, so it must wait.
-            async_kwargs = {"nonblocking": True} if nonblocking and dest is not None else {}
+            async_kwargs = (
+                {"nonblocking": True} if nonblocking and dest is not None else {}
+            )
             result = self.native.kvweave_serialize_mamba_state_paged(
-                layer_ptrs, block_ids, num_blocks, page_stride_bytes, base_off,
-                head_dim, row_stride_bytes, int(np.prod(tail[:-1])), dtype, header,
-                qbit, blocks_num, heads, head_dim,
-                asym=mamba_options.asym, scaling_method=scaling_method, out=dest,
+                layer_ptrs,
+                block_ids,
+                num_blocks,
+                page_stride_bytes,
+                base_off,
+                head_dim,
+                row_stride_bytes,
+                int(np.prod(tail[:-1])),
+                dtype,
+                header,
+                qbit,
+                blocks_num,
+                heads,
+                head_dim,
+                asym=mamba_options.asym,
+                scaling_method=scaling_method,
+                out=dest,
                 **async_kwargs,
             )
             return int(result) if dest is not None else bytes(result)
@@ -669,14 +792,27 @@ class _KVWeaveCodec:
         def svd_ssm_payload(target: torch.Tensor) -> int:
             """Spectral ssm: gathered from the pages and encoded on the device, framed GSP1 copied into ``target``."""
             if mamba_options.ssm_layer_ids is None:
-                raise RuntimeError("ssm_codec='svd' needs MambaCodecOptions.ssm_layer_ids (set at register())")
+                raise RuntimeError(
+                    "ssm_codec='svd' needs MambaCodecOptions.ssm_layer_ids (set at register())"
+                )
             return _svd_codec(mamba_options.ssm_svd).encode_framed_paged(
-                layer_ptrs, block_ids, num_blocks, page_stride_bytes, ssm_layout.byte_offset, ssm_dtype,
-                int(ssm_layout.shape[0]), mamba_options.ssm_layer_ids, target,
+                layer_ptrs,
+                block_ids,
+                num_blocks,
+                page_stride_bytes,
+                ssm_layout.byte_offset,
+                ssm_dtype,
+                int(ssm_layout.shape[0]),
+                mamba_options.ssm_layer_ids,
+                target,
             )
 
         dest = out.view(-1)
-        if dest.dtype == torch.uint8 and dest.device.type == "cpu" and dest.is_contiguous():
+        if (
+            dest.dtype == torch.uint8
+            and dest.device.type == "cpu"
+            and dest.is_contiguous()
+        ):
             # Zero-copy assembly: every sub-state is written by the native call straight
             # into its final position in ``out`` (the framing below is exactly what
             # pack_mamba_payloads / pack_conv_qkv_payloads produce), and the 4-byte length
@@ -701,11 +837,14 @@ class _KVWeaveCodec:
                 reserve(position, 4)
                 position += 4
                 written = state_payload(
-                    "conv", conv_dtype, (*conv_layout.shape[:-1], width),
+                    "conv",
+                    conv_dtype,
+                    (*conv_layout.shape[:-1], width),
                     conv_layout.byte_offset + segment_start * conv_dtype.itemsize,
                     conv_dim * conv_dtype.itemsize,
                     mamba_options.conv_scaling_method,
-                    mamba_options.conv_qbit, dest[position:],
+                    mamba_options.conv_qbit,
+                    dest[position:],
                 )
                 struct.pack_into(">I", frame, length_pos, written)
                 position += written
@@ -722,10 +861,14 @@ class _KVWeaveCodec:
                 frame[position] = 1  # ssm payload flag: quantized
                 position += 1
                 written = state_payload(
-                    "ssm", ssm_dtype, tuple(ssm_layout.shape), ssm_layout.byte_offset,
+                    "ssm",
+                    ssm_dtype,
+                    tuple(ssm_layout.shape),
+                    ssm_layout.byte_offset,
                     int(ssm_layout.shape[-1]) * ssm_dtype.itemsize,
                     mamba_options.ssm_scaling_method,
-                    mamba_options.ssm_qbit, dest[position:],
+                    mamba_options.ssm_qbit,
+                    dest[position:],
                 )
             struct.pack_into(">I", frame, length_pos, written + 1)
             return position + written
@@ -735,7 +878,9 @@ class _KVWeaveCodec:
         for width in conv_segments:
             conv_parts.append(
                 state_payload(
-                    "conv", conv_dtype, (*conv_layout.shape[:-1], width),
+                    "conv",
+                    conv_dtype,
+                    (*conv_layout.shape[:-1], width),
                     conv_layout.byte_offset + segment_start * conv_dtype.itemsize,
                     conv_dim * conv_dtype.itemsize,
                     mamba_options.conv_scaling_method,
@@ -748,16 +893,27 @@ class _KVWeaveCodec:
 
             heads = int(ssm_layout.shape[0])
             scratch = torch.empty(
-                framed_upper_bound(layers, blocks, heads, 128, 128, mamba_options.ssm_svd.budget_bits),
+                framed_upper_bound(
+                    layers, blocks, heads, 128, 128, mamba_options.ssm_svd.budget_bits
+                ),
                 dtype=torch.uint8,
             )
-            ssm_flag, ssm_payload = b"\x03", bytes(memoryview(scratch.numpy())[: svd_ssm_payload(scratch)])
+            ssm_flag, ssm_payload = (
+                b"\x03",
+                bytes(memoryview(scratch.numpy())[: svd_ssm_payload(scratch)]),
+            )
         else:
-            ssm_flag, ssm_payload = b"\x01", state_payload(
-                "ssm", ssm_dtype, tuple(ssm_layout.shape), ssm_layout.byte_offset,
-                int(ssm_layout.shape[-1]) * ssm_dtype.itemsize,
-                mamba_options.ssm_scaling_method,
-                mamba_options.ssm_qbit,
+            ssm_flag, ssm_payload = (
+                b"\x01",
+                state_payload(
+                    "ssm",
+                    ssm_dtype,
+                    tuple(ssm_layout.shape),
+                    ssm_layout.byte_offset,
+                    int(ssm_layout.shape[-1]) * ssm_dtype.itemsize,
+                    mamba_options.ssm_scaling_method,
+                    mamba_options.ssm_qbit,
+                ),
             )
         payload = self.pack_mamba_payloads(
             b"\x01" + self.pack_conv_qkv_payloads(*conv_parts), ssm_flag + ssm_payload
@@ -805,7 +961,9 @@ class _KVWeaveCodec:
         else:
             blob = self._tensor_bytes(src)
         conv_payload, ssm_payload = self.unpack_mamba_payloads(blob)
-        svd_ssm = ssm_payload[0] == 3   # spectral ssm: framed GSP1, decoded by the spectral kernel
+        svd_ssm = (
+            ssm_payload[0] == 3
+        )  # spectral ssm: framed GSP1, decoded by the spectral kernel
         if conv_payload[0] != 1 or ssm_payload[0] not in (1, 3):
             raise ValueError("paged Mamba decode needs both sub-states quantized")
         conv_layout, ssm_layout = mamba_layout
@@ -830,11 +988,24 @@ class _KVWeaveCodec:
                     f"Mamba payload shape {shape} does not match the paged destination"
                 )
             self.native.kvweave_dequantize_mamba_state_paged(
-                p["q_data"], p["scales"], layer_ptrs, block_ids, num_blocks,
-                page_stride_bytes, base_off, int(shape[-1]), row_stride_bytes,
-                int(np.prod(tail[:-1])), skip_blocks, p["output_dtype"], p["qbit"],
-                p["blocks_num"], p["head_num"], p["head_dim"],
-                asym=p["asym"], scaling_method=p["scaling_method"],
+                p["q_data"],
+                p["scales"],
+                layer_ptrs,
+                block_ids,
+                num_blocks,
+                page_stride_bytes,
+                base_off,
+                int(shape[-1]),
+                row_stride_bytes,
+                int(np.prod(tail[:-1])),
+                skip_blocks,
+                p["output_dtype"],
+                p["qbit"],
+                p["blocks_num"],
+                p["head_num"],
+                p["head_dim"],
+                asym=p["asym"],
+                scaling_method=p["scaling_method"],
                 **async_kwargs,
             )
 
@@ -854,13 +1025,24 @@ class _KVWeaveCodec:
             )
         ssm_itemsize = KVWeaveCodecConfig.mamba_dtype(ssm_layout.dtype_str).itemsize
         if svd_ssm:
-            if not hasattr(self.native, "spectral_decode_chunk_paged") or tuple(ssm_layout.shape[1:]) != (128, 128):
-                raise ValueError("paged svd ssm decode needs the spectral paged kernel and 128 x 128 heads")
+            if not hasattr(self.native, "spectral_decode_chunk_paged") or tuple(
+                ssm_layout.shape[1:]
+            ) != (128, 128):
+                raise ValueError(
+                    "paged svd ssm decode needs the spectral paged kernel and 128 x 128 heads"
+                )
             _svd_codec(
                 _SVD_LAST_OPTIONS[0] if _SVD_LAST_OPTIONS else SvdOptions.from_env()
             ).decode_framed_paged(
-                ssm_payload[1:], layer_ptrs, block_ids, num_blocks, page_stride_bytes, ssm_layout.byte_offset,
-                KVWeaveCodecConfig.mamba_dtype(ssm_layout.dtype_str), int(ssm_layout.shape[0]), skip_blocks,
+                ssm_payload[1:],
+                layer_ptrs,
+                block_ids,
+                num_blocks,
+                page_stride_bytes,
+                ssm_layout.byte_offset,
+                KVWeaveCodecConfig.mamba_dtype(ssm_layout.dtype_str),
+                int(ssm_layout.shape[0]),
+                skip_blocks,
             )
             return
         decode(
@@ -958,12 +1140,8 @@ class _KVWeaveCodec:
         """Return conv/SSM direct eligibility before any split is prepared."""
         conv_layout, ssm_layout = mamba_layout
         is_two_plane = raw_chunk.dim() == 4 and int(raw_chunk.shape[0]) == 2
-        plane_bytes = (
-            tokens_per_block * raw_chunk.shape[-1] * raw_chunk.element_size()
-        )
-        ssm_element_size = KVWeaveCodecConfig.mamba_dtype(
-            ssm_layout.dtype_str
-        ).itemsize
+        plane_bytes = tokens_per_block * raw_chunk.shape[-1] * raw_chunk.element_size()
+        ssm_element_size = KVWeaveCodecConfig.mamba_dtype(ssm_layout.dtype_str).itemsize
         conv_direct = (
             mamba_options.conv_quant_enabled
             and self.supports_mamba_conv_direct(mamba_options, raw_chunk)
@@ -1003,7 +1181,9 @@ class _KVWeaveCodec:
         return memoryview(payload.numpy())
 
     @staticmethod
-    def _payload_tail(payload: torch.Tensor, offset: int, dtype: torch.dtype) -> torch.Tensor:
+    def _payload_tail(
+        payload: torch.Tensor, offset: int, dtype: torch.dtype
+    ) -> torch.Tensor:
         if dtype == torch.int8:
             return payload[offset:].view(torch.int8)
         if dtype == torch.uint8:
@@ -1023,7 +1203,9 @@ class _KVWeaveCodec:
             itemsize = dtype.itemsize
             tail = payload[offset:]
             if offset % itemsize:
-                return torch.frombuffer(bytearray(tail.contiguous().numpy().tobytes()), dtype=dtype)
+                return torch.frombuffer(
+                    bytearray(tail.contiguous().numpy().tobytes()), dtype=dtype
+                )
             return tail.view(dtype)
         raise ValueError(f"unsupported KVWeave payload view dtype: {dtype}")
 
@@ -1032,7 +1214,9 @@ class _KVWeaveCodec:
     ) -> int:
         """Estimate the upper bound needed for one serialized KV buffer."""
         return sum(
-            self._estimate_shape(tuple(int(dim) for dim in shape), dtype, scaling_method)
+            self._estimate_shape(
+                tuple(int(dim) for dim in shape), dtype, scaling_method
+            )
             for shape, dtype in zip(layout_desc.shapes, layout_desc.dtypes, strict=True)
         )
 
@@ -1061,12 +1245,22 @@ class _KVWeaveCodec:
             return 32 + elements * dtype.itemsize
         scales = self._fused_scale_count(tokens, hidden, layers, method)
         header = 32 + 4 * len(shape)
-        return int(
-            (header + 4 + scales * 12 + KVWeaveCodecConfig.quantized_bytes(elements, self.qbit))
-            * 1.02
-        ) + 4096
+        return (
+            int(
+                (
+                    header
+                    + 4
+                    + scales * 12
+                    + KVWeaveCodecConfig.quantized_bytes(elements, self.qbit)
+                )
+                * 1.02
+            )
+            + 4096
+        )
 
-    def _estimate_shape(self, shape: tuple[int, ...], dtype: torch.dtype, method: str | None) -> int:
+    def _estimate_shape(
+        self, shape: tuple[int, ...], dtype: torch.dtype, method: str | None
+    ) -> int:
         if len(shape) == 3:
             tokens, kv_size, hidden = shape
             layers = 1
@@ -1081,10 +1275,23 @@ class _KVWeaveCodec:
         if not self.quantize:
             return 32 + 2 * elements * dtype.itemsize
         if self._bundle is not None:
-            return self._estimate_fused_shape((int(layers), int(tokens), 2 * int(hidden)), dtype, method)
+            return self._estimate_fused_shape(
+                (int(layers), int(tokens), 2 * int(hidden)), dtype, method
+            )
         scales = self._scale_count(tokens, hidden, layers, method)
         header = 32 + 4 * len(shape)
-        return int((header + 8 + 2 * (4 + scales * 12) + 2 * KVWeaveCodecConfig.quantized_bytes(elements, self.qbit)) * 1.02) + 4096
+        return (
+            int(
+                (
+                    header
+                    + 8
+                    + 2 * (4 + scales * 12)
+                    + 2 * KVWeaveCodecConfig.quantized_bytes(elements, self.qbit)
+                )
+                * 1.02
+            )
+            + 4096
+        )
 
     def serialize_tensor(
         self,
@@ -1111,29 +1318,52 @@ class _KVWeaveCodec:
         if self._bundle is not None:
             return bytes(
                 self.serialize_fused_tensor(
-                    self._split_to_fused(shape.tensor4d), method, attention_layer_ids=attention_layer_ids
+                    self._split_to_fused(shape.tensor4d),
+                    method,
+                    attention_layer_ids=attention_layer_ids,
                 )
             )
-        rh, asym, precond = (False, False, False) if method == "per_tensor" else (self.rh, self.asym, self.precond)
+        rh, asym, precond = (
+            (False, False, False)
+            if method == "per_tensor"
+            else (self.rh, self.asym, self.precond)
+        )
         header = self._quant_header(shape, work.dtype, method, rh, asym, precond)
         ids = KVWeaveCodecConfig.next_scale_ids(2)
         signs, perm = self._attention_precond(
             method, rh, precond, shape.chunk_tokens, shape.hidden_dim
         )
-        payload = bytes(self.native.kvweave_serialize_chunk(
-            shape.tensor4d, header, ids[0], ids[1], qbit=self.qbit,
-            blocks_num=max(1, shape.chunk_tokens // self.block_size),
-            block_size=self.block_size, head_num=self._head_num(shape.hidden_dim),
-            head_dim=self._head_dim(shape.hidden_dim), num_layers=shape.num_layers,
-            rh=rh, asym=asym, scaling_method=method, signs=signs, perm=perm,
-            num_threads=self.num_threads,
-        ))
+        payload = bytes(
+            self.native.kvweave_serialize_chunk(
+                shape.tensor4d,
+                header,
+                ids[0],
+                ids[1],
+                qbit=self.qbit,
+                blocks_num=max(1, shape.chunk_tokens // self.block_size),
+                block_size=self.block_size,
+                head_num=self._head_num(shape.hidden_dim),
+                head_dim=self._head_dim(shape.hidden_dim),
+                num_layers=shape.num_layers,
+                rh=rh,
+                asym=asym,
+                scaling_method=method,
+                signs=signs,
+                perm=perm,
+                num_threads=self.num_threads,
+            )
+        )
         raw_bytes = work.numel() * work.element_size()
         logger.debug(
             "KVWeave quantize store shape=%s dtype=%s qbit=%d scaling=%s "
             "raw_bytes=%d payload_bytes=%d ratio=%.4f",
-            tuple(work.shape), work.dtype, self.qbit, method, raw_bytes,
-            len(payload), len(payload) / raw_bytes if raw_bytes else 0.0,
+            tuple(work.shape),
+            work.dtype,
+            self.qbit,
+            method,
+            raw_bytes,
+            len(payload),
+            len(payload) / raw_bytes if raw_bytes else 0.0,
         )
         return payload
 
@@ -1171,10 +1401,18 @@ class _KVWeaveCodec:
             parsed["scaling"], parsed["rh"], parsed["precond"], shape[2], shape[3]
         )
         kwargs = dict(
-            qbit=parsed["qbit"], blocks_num=parsed["blocks_num"], block_size=self.block_size,
-            head_num=parsed["head_num"], head_dim=parsed["head_dim"], rh=parsed["rh"],
-            asym=parsed["asym"], scaling_method=parsed["scaling"], output_dtype=dst.dtype,
-            signs=signs, perm=perm, num_threads=self.num_threads,
+            qbit=parsed["qbit"],
+            blocks_num=parsed["blocks_num"],
+            block_size=self.block_size,
+            head_num=parsed["head_num"],
+            head_dim=parsed["head_dim"],
+            rh=parsed["rh"],
+            asym=parsed["asym"],
+            scaling_method=parsed["scaling"],
+            output_dtype=dst.dtype,
+            signs=signs,
+            perm=perm,
+            num_threads=self.num_threads,
         )
         if (
             hasattr(self.native, "kvweave_dequantize_chunk_into_4d")
@@ -1182,11 +1420,24 @@ class _KVWeaveCodec:
             and dst.device.type == "cpu"
         ):
             self.native.kvweave_dequantize_chunk_into_4d(
-                q, parsed["k_scales"], parsed["v_scales"], dst, shape[1], shape[2], shape[3], **kwargs
+                q,
+                parsed["k_scales"],
+                parsed["v_scales"],
+                dst,
+                shape[1],
+                shape[2],
+                shape[3],
+                **kwargs,
             )
             return
         restored = self.native.kvweave_dequantize_chunk(
-            q, parsed["k_scales"], parsed["v_scales"], shape[1], shape[2], shape[3], **kwargs
+            q,
+            parsed["k_scales"],
+            parsed["v_scales"],
+            shape[1],
+            shape[2],
+            shape[3],
+            **kwargs,
         )
         if dst.dim() == 3:
             restored = restored.squeeze(1).permute(1, 0, 2)
@@ -1221,7 +1472,9 @@ class _KVWeaveCodec:
         method: str,
         per_head_scales: bool,
         attention_layer_ids: Sequence[int] | None = None,
-    ) -> tuple[bytes, bool, bool, torch.Tensor | None, torch.Tensor | None, dict[str, int]]:
+    ) -> tuple[
+        bytes, bool, bool, torch.Tensor | None, torch.Tensor | None, dict[str, int]
+    ]:
         """Header and RH/asym/precond parameters for quantizing a fused chunk.
 
         Returns:
@@ -1235,7 +1488,9 @@ class _KVWeaveCodec:
         precond = rh and self.precond
         bundle = precond and self._bundle is not None
         if bundle and not per_head_scales:
-            raise ValueError("kvbundle tables need the per-head fused K|V attention layout")
+            raise ValueError(
+                "kvbundle tables need the per-head fused K|V attention layout"
+            )
         flags = (
             (1 if rh else 0)
             | (2 if asym else 0)
@@ -1255,7 +1510,9 @@ class _KVWeaveCodec:
         signs = perm = None
         extra: dict[str, int] = {}
         if bundle:
-            signs, perm, extra = self._bundle_kwargs(attention_layer_ids, layers, hidden)
+            signs, perm, extra = self._bundle_kwargs(
+                attention_layer_ids, layers, hidden
+            )
         elif precond:
             transform_size = self._fused_rh_transform_size(
                 tokens, hidden, self._fused_head_dim(hidden), method, per_head_scales
@@ -1289,38 +1546,70 @@ class _KVWeaveCodec:
         head_dim = self._fused_head_dim(hidden)
         per_head_scales = method != "per_tensor" and head_num > 1
         header, rh, asym, signs, perm, extra = self._fused_quant_params(
-            work.dtype, shape, method, per_head_scales, attention_layer_ids=attention_layer_ids
+            work.dtype,
+            shape,
+            method,
+            per_head_scales,
+            attention_layer_ids=attention_layer_ids,
         )
         blocks_num = max(1, tokens // self.block_size)
         if self.fused_quant_uses_direct(hidden, method):
             result = self.native.kvweave_serialize_fused_chunk_direct(
-                work, header, self.qbit, head_num, head_dim,
-                rh=rh, asym=asym, scaling_method=method,
-                signs=signs, perm=perm, num_threads=self.num_threads, out=out, **extra,
+                work,
+                header,
+                self.qbit,
+                head_num,
+                head_dim,
+                rh=rh,
+                asym=asym,
+                scaling_method=method,
+                signs=signs,
+                perm=perm,
+                num_threads=self.num_threads,
+                out=out,
+                **extra,
             )
             return result if out is not None else bytes(result)
         if extra:
-            raise ValueError("kvbundle tables need the direct fused quantization kernels")
+            raise ValueError(
+                "kvbundle tables need the direct fused quantization kernels"
+            )
         native_src = work
         native_layers = layers
         if per_head_scales:
             native_src = self.split_fused_attention_heads(work, head_num, head_dim)
             native_layers *= head_num
         native_kwargs = dict(
-            qbit=self.qbit, blocks_num=blocks_num,
-            block_size=self.block_size, head_num=head_num, head_dim=head_dim,
-            num_layers=native_layers, rh=rh, asym=asym, scaling_method=method,
-            signs=signs, perm=perm,
+            qbit=self.qbit,
+            blocks_num=blocks_num,
+            block_size=self.block_size,
+            head_num=head_num,
+            head_dim=head_dim,
+            num_layers=native_layers,
+            rh=rh,
+            asym=asym,
+            scaling_method=method,
+            signs=signs,
+            perm=perm,
             num_threads=self.num_threads,
         )
-        if out is not None and hasattr(self.native, "kvweave_serialize_chunk_state_into"):
-            return int(self.native.kvweave_serialize_chunk_state_into(
-                native_src.view(-1), out.view(-1), header,
-                KVWeaveCodecConfig.next_scale_id(), **native_kwargs,
-            ))
+        if out is not None and hasattr(
+            self.native, "kvweave_serialize_chunk_state_into"
+        ):
+            return int(
+                self.native.kvweave_serialize_chunk_state_into(
+                    native_src.view(-1),
+                    out.view(-1),
+                    header,
+                    KVWeaveCodecConfig.next_scale_id(),
+                    **native_kwargs,
+                )
+            )
         return bytes(
             self.native.kvweave_serialize_chunk_state(
-                native_src.view(-1), header, KVWeaveCodecConfig.next_scale_id(),
+                native_src.view(-1),
+                header,
+                KVWeaveCodecConfig.next_scale_id(),
                 **native_kwargs,
             )
         )
@@ -1336,7 +1625,9 @@ class _KVWeaveCodec:
         layers, tokens, hidden = map(int, source.shape)
         if hidden != head_num * head_dim:
             raise ValueError("fused hidden size does not match head layout")
-        if kvweave_quant is not None and hasattr(kvweave_quant, "kvweave_split_fused_heads"):
+        if kvweave_quant is not None and hasattr(
+            kvweave_quant, "kvweave_split_fused_heads"
+        ):
             return kvweave_quant.kvweave_split_fused_heads(
                 source.contiguous(), head_num, head_dim, num_threads, None
             )
@@ -1368,7 +1659,9 @@ class _KVWeaveCodec:
         signs = perm = None
         extra: dict[str, int] = {}
         if parsed["bundle"]:
-            signs, perm, extra = self._bundle_kwargs(attention_layer_ids, layers, hidden)
+            signs, perm, extra = self._bundle_kwargs(
+                attention_layer_ids, layers, hidden
+            )
         elif parsed["precond"]:
             transform_size = self._fused_rh_transform_size(
                 tokens,
@@ -1378,7 +1671,9 @@ class _KVWeaveCodec:
                 parsed["per_head_scales"],
             )
             signs, perm = self._config.precond_tensors(transform_size)
-        native_layers = layers * parsed["head_num"] if parsed["per_head_scales"] else layers
+        native_layers = (
+            layers * parsed["head_num"] if parsed["per_head_scales"] else layers
+        )
         native_hidden = parsed["head_dim"] if parsed["per_head_scales"] else hidden
         if (
             parsed["per_head_scales"]
@@ -1389,24 +1684,46 @@ class _KVWeaveCodec:
             # kvbundle tables only exist in the direct kernels (on XPU too, where it is otherwise the slower path)
             and (
                 self.supports_fused_direct_dequant()
-                or (parsed["bundle"] and hasattr(self.native, "kvweave_dequantize_fused_chunk_direct"))
+                or (
+                    parsed["bundle"]
+                    and hasattr(self.native, "kvweave_dequantize_fused_chunk_direct")
+                )
             )
         ):
             self.native.kvweave_dequantize_fused_chunk_direct(
-                q, parsed["scales"], dst, layers, tokens, parsed["head_num"],
-                parsed["head_dim"], parsed["qbit"], rh=parsed["rh"],
-                asym=parsed["asym"], scaling_method=parsed["scaling"],
-                signs=signs, perm=perm, num_threads=self.num_threads, **extra,
+                q,
+                parsed["scales"],
+                dst,
+                layers,
+                tokens,
+                parsed["head_num"],
+                parsed["head_dim"],
+                parsed["qbit"],
+                rh=parsed["rh"],
+                asym=parsed["asym"],
+                scaling_method=parsed["scaling"],
+                signs=signs,
+                perm=perm,
+                num_threads=self.num_threads,
+                **extra,
             )
             return
         if extra:
-            raise ValueError("kvbundle tables need the direct fused dequantization kernels")
+            raise ValueError(
+                "kvbundle tables need the direct fused dequantization kernels"
+            )
         native_kwargs = dict(
-            qbit=parsed["qbit"], blocks_num=blocks_num,
-            block_size=self.block_size, head_num=parsed["head_num"],
-            head_dim=parsed["head_dim"], rh=parsed["rh"], asym=parsed["asym"],
-            scaling_method=parsed["scaling"], output_dtype=dst.dtype,
-            signs=signs, perm=perm,
+            qbit=parsed["qbit"],
+            blocks_num=blocks_num,
+            block_size=self.block_size,
+            head_num=parsed["head_num"],
+            head_dim=parsed["head_dim"],
+            rh=parsed["rh"],
+            asym=parsed["asym"],
+            scaling_method=parsed["scaling"],
+            output_dtype=dst.dtype,
+            signs=signs,
+            perm=perm,
             num_threads=self.num_threads,
         )
         if (
@@ -1416,16 +1733,28 @@ class _KVWeaveCodec:
         ):
             # XPU module: DMA straight into dst, head merge done on the device.
             self.native.kvweave_dequantize_chunk_state_into(
-                q, parsed["scales"], dst.view(-1), native_layers, tokens, native_hidden,
+                q,
+                parsed["scales"],
+                dst.view(-1),
+                native_layers,
+                tokens,
+                native_hidden,
                 merge_head_num=parsed["head_num"] if parsed["per_head_scales"] else 0,
                 **native_kwargs,
             )
             return
         restored = self.native.kvweave_dequantize_chunk_state(
-            q, parsed["scales"], native_layers, tokens, native_hidden, **native_kwargs,
+            q,
+            parsed["scales"],
+            native_layers,
+            tokens,
+            native_hidden,
+            **native_kwargs,
         )
         if parsed["per_head_scales"]:
-            if kvweave_quant is not None and hasattr(kvweave_quant, "kvweave_merge_fused_heads"):
+            if kvweave_quant is not None and hasattr(
+                kvweave_quant, "kvweave_merge_fused_heads"
+            ):
                 kvweave_quant.kvweave_merge_fused_heads(
                     restored,
                     layers,
@@ -1505,7 +1834,14 @@ class _KVWeaveCodec:
             tokens, kv_size, hidden = map(int, tensor.shape)
             if kv_size != 2:
                 raise ValueError("KVWeave expects [T, 2, H]")
-            return _KVShape(tensor.permute(1, 0, 2).unsqueeze(1).contiguous(), tuple(tensor.shape), 1, tokens, hidden, 3)
+            return _KVShape(
+                tensor.permute(1, 0, 2).unsqueeze(1).contiguous(),
+                tuple(tensor.shape),
+                1,
+                tokens,
+                hidden,
+                3,
+            )
         if tensor.dim() == 4:
             kv_size, layers, tokens, hidden = map(int, tensor.shape)
             if kv_size != 2:
@@ -1514,11 +1850,41 @@ class _KVWeaveCodec:
         raise ValueError(f"unsupported KVWeave tensor shape: {tuple(tensor.shape)}")
 
     def _raw_payload(self, tensor: torch.Tensor, shape: _KVShape) -> bytes:
-        header = struct.pack(">4sBBB", self._config.MAGIC_RAW, shape.original_ndim, 1, self._config.DTYPE_TO_CODE.get(tensor.dtype, 0))
-        return header + struct.pack(">" + "i" * shape.original_ndim, *shape.header_shape) + self._tensor_bytes(tensor)
+        header = struct.pack(
+            ">4sBBB",
+            self._config.MAGIC_RAW,
+            shape.original_ndim,
+            1,
+            self._config.DTYPE_TO_CODE.get(tensor.dtype, 0),
+        )
+        return (
+            header
+            + struct.pack(">" + "i" * shape.original_ndim, *shape.header_shape)
+            + self._tensor_bytes(tensor)
+        )
 
-    def _quant_header(self, shape: _KVShape, dtype: torch.dtype, method: str, rh: bool, asym: bool, precond: bool) -> bytes:
-        return struct.pack(">4sBBBBBBBB" + "i" * shape.original_ndim, self._config.MAGIC_QUANT, self.qbit, int(rh), int(asym), int(precond), shape.original_ndim, 1, self._config.SCALING_TO_CODE.get(method, 1), self._config.DTYPE_TO_CODE.get(dtype, 0), *shape.header_shape)
+    def _quant_header(
+        self,
+        shape: _KVShape,
+        dtype: torch.dtype,
+        method: str,
+        rh: bool,
+        asym: bool,
+        precond: bool,
+    ) -> bytes:
+        return struct.pack(
+            ">4sBBBBBBBB" + "i" * shape.original_ndim,
+            self._config.MAGIC_QUANT,
+            self.qbit,
+            int(rh),
+            int(asym),
+            int(precond),
+            shape.original_ndim,
+            1,
+            self._config.SCALING_TO_CODE.get(method, 1),
+            self._config.DTYPE_TO_CODE.get(dtype, 0),
+            *shape.header_shape,
+        )
 
     def _read_header(self, payload: torch.Tensor) -> dict[str, object]:
         """Read the attention payload header without copying q_data."""
@@ -1530,10 +1896,17 @@ class _KVWeaveCodec:
             offset += 3
             shape = tuple(struct.unpack_from(">" + "i" * ndim, raw, offset))
             offset += 4 * ndim
-            return {"raw": True, "shape": shape, "dtype": self._config.CODE_TO_DTYPE.get(dtype_code, torch.float16), "data_offset": offset}
+            return {
+                "raw": True,
+                "shape": shape,
+                "dtype": self._config.CODE_TO_DTYPE.get(dtype_code, torch.float16),
+                "data_offset": offset,
+            }
         if magic != self._config.MAGIC_QUANT:
             raise ValueError(f"invalid KVWeave payload magic: {magic!r}")
-        qbit, rh, asym, precond, ndim, _, scaling_code, dtype_code = struct.unpack_from(">BBBBBBBB", raw, offset)
+        qbit, rh, asym, precond, ndim, _, scaling_code, dtype_code = struct.unpack_from(
+            ">BBBBBBBB", raw, offset
+        )
         offset += 8
         shape = tuple(struct.unpack_from(">" + "i" * ndim, raw, offset))
         offset += 4 * ndim
@@ -1542,10 +1915,27 @@ class _KVWeaveCodec:
         for _ in range(2):
             size = struct.unpack_from(">I", raw, offset)[0]
             offset += 4
-            scales.append(bytes(raw[offset:offset + size]))
+            scales.append(bytes(raw[offset : offset + size]))
             offset += size
-        method = {value: key for key, value in self._config.SCALING_TO_CODE.items()}.get(scaling_code, self.scaling_method)
-        return {"raw": False, "shape4d": shape4d, "qbit": qbit, "rh": bool(rh), "asym": bool(asym), "precond": bool(precond), "scaling": method, "dtype": self._config.CODE_TO_DTYPE.get(dtype_code, torch.float16), "k_scales": scales[0], "v_scales": scales[1], "q_offset": offset, "blocks_num": max(1, shape4d[2] // self.block_size), "head_num": self._head_num(shape4d[3]), "head_dim": self._head_dim(shape4d[3])}
+        method = {
+            value: key for key, value in self._config.SCALING_TO_CODE.items()
+        }.get(scaling_code, self.scaling_method)
+        return {
+            "raw": False,
+            "shape4d": shape4d,
+            "qbit": qbit,
+            "rh": bool(rh),
+            "asym": bool(asym),
+            "precond": bool(precond),
+            "scaling": method,
+            "dtype": self._config.CODE_TO_DTYPE.get(dtype_code, torch.float16),
+            "k_scales": scales[0],
+            "v_scales": scales[1],
+            "q_offset": offset,
+            "blocks_num": max(1, shape4d[2] // self.block_size),
+            "head_num": self._head_num(shape4d[3]),
+            "head_dim": self._head_dim(shape4d[3]),
+        }
 
     def _attention_precond(
         self, method: str, rh: bool, precond: bool, tokens: int, hidden: int
@@ -1564,13 +1954,19 @@ class _KVWeaveCodec:
         return self._config.precond_tensors(size)
 
     def _head_num(self, hidden: int) -> int:
-        return self.num_kv_heads if self.num_kv_heads > 1 and hidden % self.num_kv_heads == 0 else 1
+        return (
+            self.num_kv_heads
+            if self.num_kv_heads > 1 and hidden % self.num_kv_heads == 0
+            else 1
+        )
 
     def _head_dim(self, hidden: int) -> int:
         return self.head_dim or hidden // self._head_num(hidden)
 
     def _is_attention_shape(self, h_merged: int) -> bool:
-        expected_hidden = self.num_kv_heads * self.head_dim if self.head_dim > 0 else h_merged
+        expected_hidden = (
+            self.num_kv_heads * self.head_dim if self.head_dim > 0 else h_merged
+        )
         return h_merged > 0 and h_merged == expected_hidden
 
     def _fused_head_dim(self, hidden: int) -> int:
@@ -1606,11 +2002,19 @@ class _KVWeaveCodec:
         return max(1, base * layers if layers > 1 else base)
 
     def _scale_count(self, tokens: int, hidden: int, layers: int, method: str) -> int:
-        base = tokens if method == "per_token" else self._head_dim(hidden) if method == "per_channel" else 1
+        base = (
+            tokens
+            if method == "per_token"
+            else self._head_dim(hidden)
+            if method == "per_channel"
+            else 1
+        )
         return max(1, base * layers if layers > 1 else base)
 
     @staticmethod
-    def _mamba_layout(substate: str, shape: tuple[int, ...], method: str) -> tuple[int, int, int, int]:
+    def _mamba_layout(
+        substate: str, shape: tuple[int, ...], method: str
+    ) -> tuple[int, int, int, int]:
         return KVWeaveCodecConfig.mamba_layout(substate, shape, method)
 
     @staticmethod
@@ -1664,13 +2068,19 @@ class _KVWeaveCodec:
                 raise ValueError("Mamba split out tensor does not match real layout")
             return target
 
-        def read(desc: MambaSubStateWireLayout, dtype: torch.dtype, target: torch.Tensor | None) -> torch.Tensor:
+        def read(
+            desc: MambaSubStateWireLayout,
+            dtype: torch.dtype,
+            target: torch.Tensor | None,
+        ) -> torch.Tensor:
             destination = validate_and_target(desc, dtype, target)
-            destination_bytes = destination.view(torch.uint8).reshape(layers, blocks, -1)
+            destination_bytes = destination.view(torch.uint8).reshape(
+                layers, blocks, -1
+            )
             end = desc.byte_offset + desc.byte_length
             if not is_two_plane:
                 pages = raw.view(torch.uint8).reshape(layers, blocks, page_bytes)
-                destination_bytes.copy_(pages[:, :, desc.byte_offset:end])
+                destination_bytes.copy_(pages[:, :, desc.byte_offset : end])
                 return destination
 
             plane_bytes = block_size * hidden * raw.element_size()
@@ -1685,12 +2095,14 @@ class _KVWeaveCodec:
                 # Vectorized over all (layer, block) pairs at once instead of a
                 # per-(layer, block) Python loop -- raw[plane_index] is already
                 # contiguous (slicing a contiguous tensor's outermost dim).
-                plane_view = raw[plane_index].view(torch.uint8).reshape(
-                    layers, blocks, plane_bytes
+                plane_view = (
+                    raw[plane_index]
+                    .view(torch.uint8)
+                    .reshape(layers, blocks, plane_bytes)
                 )
-                destination_bytes[
-                    :, :, source_offset : source_offset + copy_bytes
-                ] = plane_view[:, :, plane_offset : plane_offset + copy_bytes]
+                destination_bytes[:, :, source_offset : source_offset + copy_bytes] = (
+                    plane_view[:, :, plane_offset : plane_offset + copy_bytes]
+                )
                 source_offset += copy_bytes
                 page_offset += copy_bytes
             return destination
@@ -1750,7 +2162,7 @@ class _KVWeaveCodec:
             raise ValueError("Mamba sub-state tensor does not match byte layout")
         if planes == 1:
             out.view(torch.uint8).reshape(layers, blocks, page_bytes)[
-                :, :, desc.byte_offset:end
+                :, :, desc.byte_offset : end
             ] = raw
             return
         plane_bytes = block_size * hidden_dim * output_dtype.itemsize
@@ -1767,8 +2179,8 @@ class _KVWeaveCodec:
             # of a per-block Python loop -- out[plane_index] is
             # already contiguous (slicing a contiguous tensor's
             # outermost dim).
-            dest_view = out[plane_index].view(torch.uint8).reshape(
-                layers, blocks, plane_bytes
+            dest_view = (
+                out[plane_index].view(torch.uint8).reshape(layers, blocks, plane_bytes)
             )
             dest_view[:, :, plane_offset : plane_offset + copy_bytes] = raw[
                 :, :, source_offset : source_offset + copy_bytes
@@ -1777,27 +2189,57 @@ class _KVWeaveCodec:
             page_offset += copy_bytes
 
     @staticmethod
-    def merge_mamba_chunk(split: MambaChunkSplit, layout: tuple[MambaSubStateWireLayout, MambaSubStateWireLayout], block_size: int, hidden_dim: int, raw_shape: torch.Size | None = None, raw_dtype: torch.dtype | None = None, out: torch.Tensor | None = None) -> torch.Tensor:
+    def merge_mamba_chunk(
+        split: MambaChunkSplit,
+        layout: tuple[MambaSubStateWireLayout, MambaSubStateWireLayout],
+        block_size: int,
+        hidden_dim: int,
+        raw_shape: torch.Size | None = None,
+        raw_dtype: torch.dtype | None = None,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Rebuild the opaque page view, optionally in a caller-owned buffer."""
         conv_layout, ssm_layout = layout
         layers, blocks = map(int, split.conv.shape[:2])
         if split.ssm.shape[:2] != (layers, blocks):
-            raise ValueError("conv and ssm chunks have different layer/block dimensions")
+            raise ValueError(
+                "conv and ssm chunks have different layer/block dimensions"
+            )
         output_dtype = raw_dtype or split.conv.dtype
         planes = 1 if raw_shape is not None and len(raw_shape) == 3 else 2
         page_bytes = planes * block_size * hidden_dim * output_dtype.itemsize
         if out is not None:
             if raw_shape is None or raw_dtype is None:
                 raise ValueError("raw_shape and raw_dtype are required with out")
-            if out.shape != raw_shape or out.dtype != raw_dtype or not out.is_contiguous():
-                raise ValueError("out must be a contiguous tensor matching raw_shape/raw_dtype")
+            if (
+                out.shape != raw_shape
+                or out.dtype != raw_dtype
+                or not out.is_contiguous()
+            ):
+                raise ValueError(
+                    "out must be a contiguous tensor matching raw_shape/raw_dtype"
+                )
             _KVWeaveCodec.write_mamba_substate_into(
-                split.conv, conv_layout, out, layers, blocks, block_size,
-                hidden_dim, planes, output_dtype,
+                split.conv,
+                conv_layout,
+                out,
+                layers,
+                blocks,
+                block_size,
+                hidden_dim,
+                planes,
+                output_dtype,
             )
             _KVWeaveCodec.write_mamba_substate_into(
-                split.ssm, ssm_layout, out, layers, blocks, block_size,
-                hidden_dim, planes, output_dtype,
+                split.ssm,
+                ssm_layout,
+                out,
+                layers,
+                blocks,
+                block_size,
+                hidden_dim,
+                planes,
+                output_dtype,
             )
             return out
         pages = torch.zeros(layers, blocks, page_bytes, dtype=torch.uint8)
@@ -1806,10 +2248,16 @@ class _KVWeaveCodec:
             end = desc.byte_offset + desc.byte_length
             if raw.shape[-1] != desc.byte_length or end > page_bytes:
                 raise ValueError("Mamba sub-state tensor does not match byte layout")
-            pages[:, :, desc.byte_offset:end] = raw
+            pages[:, :, desc.byte_offset : end] = raw
         if raw_shape is not None and len(raw_shape) == 3:
             return pages.view(output_dtype).reshape(raw_shape).contiguous()
-        return pages.view(split.conv.dtype).reshape(layers, blocks, 2, block_size, hidden_dim).permute(2, 0, 1, 3, 4).reshape(2, layers, blocks * block_size, hidden_dim).contiguous()
+        return (
+            pages.view(split.conv.dtype)
+            .reshape(layers, blocks, 2, block_size, hidden_dim)
+            .permute(2, 0, 1, 3, 4)
+            .reshape(2, layers, blocks * block_size, hidden_dim)
+            .contiguous()
+        )
 
     @staticmethod
     def _mamba_state_geometry(
@@ -1873,12 +2321,14 @@ class _KVWeaveCodec:
     ) -> bytes:
         """Quantize one real Mamba sub-state with native state kernels."""
         if tensor.dtype not in KVWeaveCodecConfig.DTYPE_TO_CODE:
-            raise ValueError(f"unsupported dtype for 4-bit quantization: {tensor.dtype}")
+            raise ValueError(
+                f"unsupported dtype for 4-bit quantization: {tensor.dtype}"
+            )
         if substate not in KVWeaveCodecConfig.SUBSTATE_TO_CODE:
             raise ValueError(f"unsupported substate: {substate!r}")
         if scaling_method not in KVWeaveCodecConfig.SCALING_TO_CODE:
             raise ValueError(f"unsupported scaling_method: {scaling_method!r}")
-        if tensor.dim() < 2 :
+        if tensor.dim() < 2:
             raise ValueError("invalid Mamba tensor")
         work = tensor.detach().to("cpu").contiguous()
         shape = tuple(int(dim) for dim in work.shape)
@@ -1886,19 +2336,32 @@ class _KVWeaveCodec:
             shape, work.dtype, substate, scaling_method, asym, qbit
         )
         native = _resolve_native(device)
-        payload = bytes(native.kvweave_serialize_chunk_state(
-            work.view(-1), header, KVWeaveCodecConfig.next_scale_id(),
-            qbit=qbit, blocks_num=blocks,
-            block_size=1, head_num=heads, head_dim=head_dim,
-            num_layers=shape[0], asym=asym,
-            scaling_method=scaling_method,
-            **_cpu_thread_kwargs(device, num_threads),
-        ))
+        payload = bytes(
+            native.kvweave_serialize_chunk_state(
+                work.view(-1),
+                header,
+                KVWeaveCodecConfig.next_scale_id(),
+                qbit=qbit,
+                blocks_num=blocks,
+                block_size=1,
+                head_num=heads,
+                head_dim=head_dim,
+                num_layers=shape[0],
+                asym=asym,
+                scaling_method=scaling_method,
+                **_cpu_thread_kwargs(device, num_threads),
+            )
+        )
         raw_bytes = work.numel() * work.element_size()
         logger.debug(
             "Mamba quantize %s shape=%s dtype=%s qbit=%d raw_bytes=%d "
             "payload_bytes=%d ratio=%.4f",
-            substate, shape, work.dtype, qbit, raw_bytes, len(payload),
+            substate,
+            shape,
+            work.dtype,
+            qbit,
+            raw_bytes,
+            len(payload),
             len(payload) / raw_bytes if raw_bytes else 0.0,
         )
         return payload
@@ -1936,18 +2399,36 @@ class _KVWeaveCodec:
         elem_size = ssm_dtype.itemsize
         rows_per_page = ssm_layout.byte_length // elem_size // head_dim
         native = _resolve_native("cpu")
-        payload = bytes(native.kvweave_serialize_mamba_page_substate_direct(
-            raw_chunk, page_bytes, ssm_layout.byte_offset, head_dim, rows_per_page,
-            layers, blocks, is_two_plane, header, KVWeaveCodecConfig.next_scale_id(),
-            qbit=qbit, blocks_num=blocks_num, block_size=1, head_num=heads,
-            head_dim=head_dim, asym=asym, scaling_method=scaling_method,
-            substate_dtype=ssm_dtype, col_offset=0,
-            **_cpu_thread_kwargs("cpu", num_threads),
-        ))
+        payload = bytes(
+            native.kvweave_serialize_mamba_page_substate_direct(
+                raw_chunk,
+                page_bytes,
+                ssm_layout.byte_offset,
+                head_dim,
+                rows_per_page,
+                layers,
+                blocks,
+                is_two_plane,
+                header,
+                KVWeaveCodecConfig.next_scale_id(),
+                qbit=qbit,
+                blocks_num=blocks_num,
+                block_size=1,
+                head_num=heads,
+                head_dim=head_dim,
+                asym=asym,
+                scaling_method=scaling_method,
+                substate_dtype=ssm_dtype,
+                col_offset=0,
+                **_cpu_thread_kwargs("cpu", num_threads),
+            )
+        )
         logger.debug(
-            "Mamba quantize ssm (direct) shape=%s dtype=%s qbit=%d "
-            "payload_bytes=%d",
-            shape, ssm_dtype, qbit, len(payload),
+            "Mamba quantize ssm (direct) shape=%s dtype=%s qbit=%d payload_bytes=%d",
+            shape,
+            ssm_dtype,
+            qbit,
+            len(payload),
         )
         return payload
 
@@ -2002,11 +2483,24 @@ class _KVWeaveCodec:
         rows_per_page = ssm_layout.byte_length // elem_size // head_dim
         native = _resolve_native("cpu")
         native.kvweave_dequantize_mamba_page_substate_direct(
-            p["q_data"], p["scales"], target, page_bytes, ssm_layout.byte_offset,
-            head_dim, rows_per_page, p["num_layers"], p["num_blocks"], is_two_plane,
-            qbit=p["qbit"], blocks_num=p["blocks_num"], block_size=1,
-            head_num=p["head_num"], head_dim=head_dim, asym=p["asym"],
-            scaling_method=p["scaling_method"], substate_dtype=p["output_dtype"],
+            p["q_data"],
+            p["scales"],
+            target,
+            page_bytes,
+            ssm_layout.byte_offset,
+            head_dim,
+            rows_per_page,
+            p["num_layers"],
+            p["num_blocks"],
+            is_two_plane,
+            qbit=p["qbit"],
+            blocks_num=p["blocks_num"],
+            block_size=1,
+            head_num=p["head_num"],
+            head_dim=head_dim,
+            asym=p["asym"],
+            scaling_method=p["scaling_method"],
+            substate_dtype=p["output_dtype"],
             col_offset=0,
             **_cpu_thread_kwargs("cpu", num_threads),
         )
@@ -2077,20 +2571,38 @@ class _KVWeaveCodec:
         )
         payloads: list[bytes] = []
         for _name, col_offset, seg_dim in segments:
-            header, blocks_num, heads, head_dim = (
-                _KVWeaveCodec._mamba_state_params(
-                    (layers, blocks, kernel_hist, seg_dim), conv_dtype, "conv",
-                    scaling_method, asym, qbit,
+            header, blocks_num, heads, head_dim = _KVWeaveCodec._mamba_state_params(
+                (layers, blocks, kernel_hist, seg_dim),
+                conv_dtype,
+                "conv",
+                scaling_method,
+                asym,
+                qbit,
+            )
+            payload = bytes(
+                native.kvweave_serialize_mamba_page_substate_direct(
+                    native_raw,
+                    page_bytes,
+                    conv_layout.byte_offset,
+                    conv_dim,
+                    rows_per_page,
+                    layers,
+                    blocks,
+                    False,
+                    header,
+                    KVWeaveCodecConfig.next_scale_id(),
+                    qbit=qbit,
+                    blocks_num=blocks_num,
+                    block_size=1,
+                    head_num=heads,
+                    head_dim=head_dim,
+                    asym=asym,
+                    scaling_method=scaling_method,
+                    substate_dtype=conv_dtype,
+                    col_offset=col_offset,
+                    **_cpu_thread_kwargs("cpu", num_threads),
                 )
             )
-            payload = bytes(native.kvweave_serialize_mamba_page_substate_direct(
-                native_raw, page_bytes, conv_layout.byte_offset, conv_dim, rows_per_page,
-                layers, blocks, False, header, KVWeaveCodecConfig.next_scale_id(),
-                qbit=qbit, blocks_num=blocks_num, block_size=1, head_num=heads,
-                head_dim=head_dim, asym=asym, scaling_method=scaling_method,
-                substate_dtype=conv_dtype, col_offset=col_offset,
-                **_cpu_thread_kwargs("cpu", num_threads),
-            ))
             payloads.append(payload)
         return _KVWeaveCodec.pack_conv_qkv_payloads(*payloads)
 
@@ -2143,11 +2655,24 @@ class _KVWeaveCodec:
             elem_size = p["output_dtype"].itemsize
             rows_per_page = conv_layout.byte_length // elem_size // conv_dim
             native.kvweave_dequantize_mamba_page_substate_direct(
-                p["q_data"], p["scales"], native_target, page_bytes, conv_layout.byte_offset,
-                conv_dim, rows_per_page, p["num_layers"], p["num_blocks"], False,
-                qbit=p["qbit"], blocks_num=p["blocks_num"], block_size=1,
-                head_num=p["head_num"], head_dim=head_dim, asym=p["asym"],
-                scaling_method=p["scaling_method"], substate_dtype=p["output_dtype"],
+                p["q_data"],
+                p["scales"],
+                native_target,
+                page_bytes,
+                conv_layout.byte_offset,
+                conv_dim,
+                rows_per_page,
+                p["num_layers"],
+                p["num_blocks"],
+                False,
+                qbit=p["qbit"],
+                blocks_num=p["blocks_num"],
+                block_size=1,
+                head_num=p["head_num"],
+                head_dim=head_dim,
+                asym=p["asym"],
+                scaling_method=p["scaling_method"],
+                substate_dtype=p["output_dtype"],
                 col_offset=col_offset,
                 **_cpu_thread_kwargs("cpu", num_threads),
             )
@@ -2177,8 +2702,12 @@ class _KVWeaveCodec:
             work = tensor.detach().to("cpu").contiguous()
             shape = tuple(int(dim) for dim in work.shape)
             header, blocks, heads, head_dim = _KVWeaveCodec._mamba_state_params(
-                shape, work.dtype, job["substate"], job["scaling_method"],
-                job["asym"], job["qbit"],
+                shape,
+                work.dtype,
+                job["substate"],
+                job["scaling_method"],
+                job["asym"],
+                job["qbit"],
             )
             works.append(work.view(-1))
             headers.append(header)
@@ -2189,14 +2718,29 @@ class _KVWeaveCodec:
             num_layers_list.append(shape[0])
             asym_list.append(job["asym"])
             scaling_list.append(job["scaling_method"])
-        return list(native.kvweave_serialize_chunk_state_multi(
-            works, headers, [0] * len(jobs), [job["qbit"] for job in jobs],
-            blocks_list, block_sizes, head_nums, head_dims, num_layers_list,
-            [False] * len(jobs), asym_list, scaling_list, [None] * len(jobs), [None] * len(jobs),
-        ))
+        return list(
+            native.kvweave_serialize_chunk_state_multi(
+                works,
+                headers,
+                [0] * len(jobs),
+                [job["qbit"] for job in jobs],
+                blocks_list,
+                block_sizes,
+                head_nums,
+                head_dims,
+                num_layers_list,
+                [False] * len(jobs),
+                asym_list,
+                scaling_list,
+                [None] * len(jobs),
+                [None] * len(jobs),
+            )
+        )
 
     @staticmethod
-    def _quantize_mamba_jobs(jobs: list[dict], device: str, num_threads: int = 0) -> list[bytes]:
+    def _quantize_mamba_jobs(
+        jobs: list[dict], device: str, num_threads: int = 0
+    ) -> list[bytes]:
         """Quantize N independent Mamba substate jobs (e.g. conv-query/
         conv-key/conv-value/ssm), batching same-dtype groups into a single
         XPU round trip when ``device == "xpu"``. CPU device, a single job,
@@ -2207,8 +2751,12 @@ class _KVWeaveCodec:
         if device != "xpu" or len(jobs) <= 1:
             return [
                 _KVWeaveCodec.quantize_mamba_substate_4bit(
-                    job["tensor"], substate=job["substate"], scaling_method=job["scaling_method"],
-                    asym=job["asym"], qbit=job["qbit"], device=device,
+                    job["tensor"],
+                    substate=job["substate"],
+                    scaling_method=job["scaling_method"],
+                    asym=job["asym"],
+                    qbit=job["qbit"],
+                    device=device,
                     num_threads=num_threads,
                 )
                 for job in jobs
@@ -2222,8 +2770,12 @@ class _KVWeaveCodec:
                 idx = indices[0]
                 job = jobs[idx]
                 results[idx] = _KVWeaveCodec.quantize_mamba_substate_4bit(
-                    job["tensor"], substate=job["substate"], scaling_method=job["scaling_method"],
-                    asym=job["asym"], qbit=job["qbit"], device=device,
+                    job["tensor"],
+                    substate=job["substate"],
+                    scaling_method=job["scaling_method"],
+                    asym=job["asym"],
+                    qbit=job["qbit"],
+                    device=device,
                     num_threads=num_threads,
                 )
                 continue
@@ -2258,18 +2810,26 @@ class _KVWeaveCodec:
                 layers, blocks, *layout.shape
             )
         if flag == 2:
-            return torch.frombuffer(payload, dtype=torch.float16).reshape(
-                layers, blocks, *layout.shape
-            ).to(dtype=KVWeaveCodecConfig.mamba_dtype(layout.dtype_str))
-        if flag == 3:   # spectral (svd) ssm: framed GSP1, self-describing
+            return (
+                torch.frombuffer(payload, dtype=torch.float16)
+                .reshape(layers, blocks, *layout.shape)
+                .to(dtype=KVWeaveCodecConfig.mamba_dtype(layout.dtype_str))
+            )
+        if flag == 3:  # spectral (svd) ssm: framed GSP1, self-describing
             # decode needs only the weight tables: those of the codec encoding here, else from the environment
-            ssm = _svd_codec(_SVD_LAST_OPTIONS[0] if _SVD_LAST_OPTIONS else SvdOptions.from_env()).decode_framed(payload)
+            ssm = _svd_codec(
+                _SVD_LAST_OPTIONS[0] if _SVD_LAST_OPTIONS else SvdOptions.from_env()
+            ).decode_framed(payload)
             if tuple(ssm.shape) != (layers, blocks, *layout.shape):
                 raise RuntimeError(
                     f"svd ssm payload decoded to {tuple(ssm.shape)}, expected {(layers, blocks, *layout.shape)}"
                 )
-            return ssm.to(device=device, dtype=KVWeaveCodecConfig.mamba_dtype(layout.dtype_str))
-        return _KVWeaveCodec.dequantize_mamba_substate_4bit(payload, device=device, num_threads=num_threads)
+            return ssm.to(
+                device=device, dtype=KVWeaveCodecConfig.mamba_dtype(layout.dtype_str)
+            )
+        return _KVWeaveCodec.dequantize_mamba_substate_4bit(
+            payload, device=device, num_threads=num_threads
+        )
 
     @staticmethod
     def _decode_conv_substate(
@@ -2299,13 +2859,17 @@ class _KVWeaveCodec:
                 layers, blocks, *layout.shape
             )
         if flag == 2:
-            return torch.frombuffer(payload, dtype=torch.float16).reshape(
-                layers, blocks, *layout.shape
-            ).to(dtype=KVWeaveCodecConfig.mamba_dtype(layout.dtype_str))
+            return (
+                torch.frombuffer(payload, dtype=torch.float16)
+                .reshape(layers, blocks, *layout.shape)
+                .to(dtype=KVWeaveCodecConfig.mamba_dtype(layout.dtype_str))
+            )
         query, key, value = _KVWeaveCodec.unpack_conv_qkv_payloads(payload)
         return torch.cat(
             [
-                _KVWeaveCodec.dequantize_mamba_substate_4bit(sub, device=device, num_threads=num_threads)
+                _KVWeaveCodec.dequantize_mamba_substate_4bit(
+                    sub, device=device, num_threads=num_threads
+                )
                 for sub in (query, key, value)
             ],
             dim=-1,
@@ -2353,7 +2917,7 @@ class _KVWeaveCodec:
         )
         (scale_size,) = struct.unpack_from(">I", view, offset)
         offset += 4
-        scales = bytes(view[offset:offset + scale_size])
+        scales = bytes(view[offset : offset + scale_size])
         offset += scale_size
         output_dtype = KVWeaveCodecConfig.CODE_TO_DTYPE[dtype_code]
         q_data = torch.frombuffer(view[offset:], dtype=torch.int8)
@@ -2374,14 +2938,23 @@ class _KVWeaveCodec:
         }
 
     @staticmethod
-    def dequantize_mamba_substate_4bit(payload: bytes, device: str = "cpu", num_threads: int = 0) -> torch.Tensor:
+    def dequantize_mamba_substate_4bit(
+        payload: bytes, device: str = "cpu", num_threads: int = 0
+    ) -> torch.Tensor:
         """Decode a self-describing native Mamba sub-state payload."""
         p = _KVWeaveCodec._read_mamba_substate_payload(payload)
         native = _resolve_native(device)
         restored = native.kvweave_dequantize_chunk_state(
-            p["q_data"], p["scales"], p["num_layers"], p["num_blocks"], p["h_merged"],
-            qbit=p["qbit"], blocks_num=p["blocks_num"],
-            block_size=1, head_num=p["head_num"], head_dim=p["head_dim"],
+            p["q_data"],
+            p["scales"],
+            p["num_layers"],
+            p["num_blocks"],
+            p["h_merged"],
+            qbit=p["qbit"],
+            blocks_num=p["blocks_num"],
+            block_size=1,
+            head_num=p["head_num"],
+            head_dim=p["head_dim"],
             asym=p["asym"],
             scaling_method=p["scaling_method"],
             output_dtype=p["output_dtype"],
@@ -2390,7 +2963,9 @@ class _KVWeaveCodec:
         return restored.reshape(p["shape"])
 
     @staticmethod
-    def _dequantize_mamba_substates_batch_xpu(parsed_list: list[dict]) -> list[torch.Tensor]:
+    def _dequantize_mamba_substates_batch_xpu(
+        parsed_list: list[dict],
+    ) -> list[torch.Tensor]:
         """Batch >=2 already-parsed Mamba substate specs into one XPU
         dequantize round trip via
         ``kvweave_quant_xpu.kvweave_dequantize_chunk_state_multi``. Requires
@@ -2420,7 +2995,9 @@ class _KVWeaveCodec:
         return [r.reshape(p["shape"]) for r, p in zip(results, parsed_list)]
 
     @staticmethod
-    def _dequantize_mamba_payloads(payloads: list[bytes], device: str, num_threads: int = 0) -> list[torch.Tensor]:
+    def _dequantize_mamba_payloads(
+        payloads: list[bytes], device: str, num_threads: int = 0
+    ) -> list[torch.Tensor]:
         """Dequantize N independent Mamba substate payloads, batching
         same-output-dtype groups into a single XPU round trip when
         ``device == "xpu"`` (mirrors :meth:`_quantize_mamba_jobs`). CPU
@@ -2430,7 +3007,10 @@ class _KVWeaveCodec:
         """
         if device != "xpu" or len(payloads) <= 1:
             return [
-                _KVWeaveCodec.dequantize_mamba_substate_4bit(p, device=device, num_threads=num_threads) for p in payloads
+                _KVWeaveCodec.dequantize_mamba_substate_4bit(
+                    p, device=device, num_threads=num_threads
+                )
+                for p in payloads
             ]
         parsed_list = [_KVWeaveCodec._read_mamba_substate_payload(p) for p in payloads]
         results: list[torch.Tensor] = [None] * len(payloads)  # type: ignore[list-item]
@@ -2443,10 +3023,18 @@ class _KVWeaveCodec:
                 idx = indices[0]
                 p = parsed_list[idx]
                 restored = native.kvweave_dequantize_chunk_state(
-                    p["q_data"], p["scales"], p["num_layers"], p["num_blocks"], p["h_merged"],
-                    qbit=p["qbit"], blocks_num=p["blocks_num"],
-                    block_size=1, head_num=p["head_num"], head_dim=p["head_dim"],
-                    asym=p["asym"], scaling_method=p["scaling_method"],
+                    p["q_data"],
+                    p["scales"],
+                    p["num_layers"],
+                    p["num_blocks"],
+                    p["h_merged"],
+                    qbit=p["qbit"],
+                    blocks_num=p["blocks_num"],
+                    block_size=1,
+                    head_num=p["head_num"],
+                    head_dim=p["head_dim"],
+                    asym=p["asym"],
+                    scaling_method=p["scaling_method"],
                     output_dtype=p["output_dtype"],
                 )
                 results[idx] = restored.reshape(p["shape"])
@@ -2493,7 +3081,8 @@ class _KVWeaveCodec:
 
         dequantized = (
             _KVWeaveCodec._dequantize_mamba_payloads(native_payloads, device="xpu")
-            if native_payloads else []
+            if native_payloads
+            else []
         )
 
         if conv_indices is not None:
@@ -2525,8 +3114,13 @@ class _KVWeaveCodec:
     ) -> bytes:
         """Quantize a Mamba sub-state using the verified state layout contract."""
         return _KVWeaveCodec._quantize_mamba_substate_payload(
-            tensor, substate=substate, scaling_method=scaling_method,
-            asym=asym, qbit=qbit, device=device, num_threads=num_threads,
+            tensor,
+            substate=substate,
+            scaling_method=scaling_method,
+            asym=asym,
+            qbit=qbit,
+            device=device,
+            num_threads=num_threads,
         )
 
     @staticmethod
@@ -2568,8 +3162,8 @@ class _KVWeaveCodec:
             branch ``encode_chunk`` will actually take for this sub-state.
         """
         layers, blocks = shape[0], shape[1]
-        elements = layers * blocks * max(
-            int(np.prod(shape[2:])) if len(shape) > 2 else 1, 1
+        elements = (
+            layers * blocks * max(int(np.prod(shape[2:])) if len(shape) > 2 else 1, 1)
         )
         raw_size = elements * KVWeaveCodecConfig.mamba_dtype(dtype_str).itemsize
         if not quant_enabled:
@@ -2587,9 +3181,10 @@ class _KVWeaveCodec:
         quantized_size = (
             elements * 2
             if qbit == 16
-            else 10 + 4 * len(shape) + scale_blob + KVWeaveCodecConfig.quantized_bytes(
-                elements, qbit
-            )
+            else 10
+            + 4 * len(shape)
+            + scale_blob
+            + KVWeaveCodecConfig.quantized_bytes(elements, qbit)
         )
         return quantized_size
 
@@ -2634,7 +3229,9 @@ class _KVWeaveCodec:
         elif len(shape) == 3:
             layers, tokens, _ = shape
         else:
-            raise ValueError(f"expected Mamba chunk shape [2,L,T,H] or [L,T,H], got {shape}")
+            raise ValueError(
+                f"expected Mamba chunk shape [2,L,T,H] or [L,T,H], got {shape}"
+            )
         if block_size <= 0 or tokens % block_size:
             raise ValueError(
                 f"chunk_tokens ({tokens}) is not a multiple of block_size ({block_size})"
@@ -2661,7 +3258,11 @@ class _KVWeaveCodec:
         ):
             sub_shape = (layers, blocks, *conv_layout.shape[:-1], sub_dim)
             total += 1 + _KVWeaveCodec._estimate_substate_quantized_size(
-                "conv", sub_shape, conv_layout.dtype_str, conv_scaling, conv_qbit,
+                "conv",
+                sub_shape,
+                conv_layout.dtype_str,
+                conv_scaling,
+                conv_qbit,
                 quant_enabled=conv_quant_enabled,
             )
 
@@ -2671,9 +3272,19 @@ class _KVWeaveCodec:
             from kvweave.gdn.format import framed_upper_bound
 
             heads, v_dim, k_dim = ssm_layout.shape
-            return total + 1 + framed_upper_bound(layers, blocks, heads, k_dim, v_dim, ssm_svd.budget_bits)
+            return (
+                total
+                + 1
+                + framed_upper_bound(
+                    layers, blocks, heads, k_dim, v_dim, ssm_svd.budget_bits
+                )
+            )
         total += 1 + _KVWeaveCodec._estimate_substate_quantized_size(
-            "ssm", ssm_shape, ssm_layout.dtype_str, ssm_scaling, ssm_qbit,
+            "ssm",
+            ssm_shape,
+            ssm_layout.dtype_str,
+            ssm_scaling,
+            ssm_qbit,
             quant_enabled=ssm_quant_enabled,
         )
         return total
@@ -2689,12 +3300,7 @@ class _KVWeaveCodec:
         the exact encoded length): the padding zeros would then be read back
         as trailing ssm quantized data, corrupting the recurrent state.
         """
-        return (
-            struct.pack(">I", len(conv))
-            + conv
-            + struct.pack(">I", len(ssm))
-            + ssm
-        )
+        return struct.pack(">I", len(conv)) + conv + struct.pack(">I", len(ssm)) + ssm
 
     @staticmethod
     def unpack_mamba_payloads(blob: bytes) -> tuple[bytes, bytes]:
@@ -2904,14 +3510,18 @@ class _KVWeaveCodec:
             conv_enabled = getattr(mamba_options, "conv_quant_enabled", True)
             ssm_enabled = getattr(mamba_options, "ssm_quant_enabled", True)
             ssm_svd = ssm_enabled and mamba_options.ssm_codec == "svd"
-            ssm_raw_fallback = ssm_enabled and not ssm_svd and mamba_options.ssm_qbit == 16
+            ssm_raw_fallback = (
+                ssm_enabled and not ssm_svd and mamba_options.ssm_qbit == 16
+            )
             eligible_direct = self.mamba_encode_direct_paths(
                 mamba_layout, tokens_per_block, mamba_options, raw_chunk
             )
             conv_direct, ssm_direct = (
                 eligible_direct if mamba_split is None else (False, False)
             )
-            ssm_direct = ssm_direct and not ssm_svd   # the spectral codec always works on the split ssm tensor
+            ssm_direct = (
+                ssm_direct and not ssm_svd
+            )  # the spectral codec always works on the split ssm tensor
             layers = int(raw_chunk.shape[1] if is_two_plane else raw_chunk.shape[0])
             blocks = int(raw_chunk.shape[-2]) // tokens_per_block
 
@@ -2926,7 +3536,9 @@ class _KVWeaveCodec:
             need_split_ssm = not (ssm_direct and ssm_enabled)
             split = mamba_split
             if split is None and (need_split_conv or need_split_ssm):
-                split = self.split_mamba_chunk(raw_chunk, mamba_layout, tokens_per_block)
+                split = self.split_mamba_chunk(
+                    raw_chunk, mamba_layout, tokens_per_block
+                )
 
             # Collect every substate that needs a native quantize call
             # (conv's query/key/value when enabled and not conv_direct, ssm
@@ -2941,29 +3553,42 @@ class _KVWeaveCodec:
                     split.conv, mamba_options.conv_qkv_split
                 )
                 for sub in (query, key, value):
-                    jobs.append(dict(
-                        tensor=sub, substate="conv",
-                        scaling_method=mamba_options.conv_scaling_method,
-                        asym=mamba_options.asym,
-                        qbit=mamba_options.conv_qbit,
-                    ))
+                    jobs.append(
+                        dict(
+                            tensor=sub,
+                            substate="conv",
+                            scaling_method=mamba_options.conv_scaling_method,
+                            asym=mamba_options.asym,
+                            qbit=mamba_options.conv_qbit,
+                        )
+                    )
             if ssm_enabled and not ssm_raw_fallback and not ssm_direct and not ssm_svd:
-                jobs.append(dict(
-                    tensor=split.ssm, substate="ssm",
-                    scaling_method=mamba_options.ssm_scaling_method,
-                    asym=mamba_options.asym,
-                    qbit=mamba_options.ssm_qbit,
-                ))
+                jobs.append(
+                    dict(
+                        tensor=split.ssm,
+                        substate="ssm",
+                        scaling_method=mamba_options.ssm_scaling_method,
+                        asym=mamba_options.asym,
+                        qbit=mamba_options.ssm_qbit,
+                    )
+                )
 
-            payloads = iter(self._quantize_mamba_jobs(jobs, self.device, self.num_threads))
+            payloads = iter(
+                self._quantize_mamba_jobs(jobs, self.device, self.num_threads)
+            )
 
             if conv_enabled:
                 if conv_direct:
                     conv_payload = b"\x01" + self._quantize_mamba_conv_qkv_direct(
-                        raw_chunk, conv_layout, mamba_options.conv_qkv_split,
-                        tokens_per_block, layers, blocks,
+                        raw_chunk,
+                        conv_layout,
+                        mamba_options.conv_qkv_split,
+                        tokens_per_block,
+                        layers,
+                        blocks,
                         scaling_method=mamba_options.conv_scaling_method,
-                        asym=mamba_options.asym, qbit=mamba_options.conv_qbit,
+                        asym=mamba_options.asym,
+                        qbit=mamba_options.conv_qbit,
                         num_threads=self.num_threads,
                     )
                 else:
@@ -2976,8 +3601,12 @@ class _KVWeaveCodec:
             if ssm_enabled:
                 if ssm_svd:
                     if mamba_options.ssm_layer_ids is None:
-                        raise RuntimeError("ssm_codec='svd' needs MambaCodecOptions.ssm_layer_ids (set at register())")
-                    ssm_payload = b"\x03" + _svd_codec(mamba_options.ssm_svd).encode_framed(
+                        raise RuntimeError(
+                            "ssm_codec='svd' needs MambaCodecOptions.ssm_layer_ids (set at register())"
+                        )
+                    ssm_payload = b"\x03" + _svd_codec(
+                        mamba_options.ssm_svd
+                    ).encode_framed(
                         split.ssm.to(torch.float32), mamba_options.ssm_layer_ids
                     )
                 elif ssm_raw_fallback:
@@ -2986,9 +3615,14 @@ class _KVWeaveCodec:
                     )
                 elif ssm_direct:
                     ssm_payload = b"\x01" + self._quantize_mamba_ssm_direct(
-                        raw_chunk, ssm_layout, tokens_per_block, layers, blocks,
+                        raw_chunk,
+                        ssm_layout,
+                        tokens_per_block,
+                        layers,
+                        blocks,
                         scaling_method=mamba_options.ssm_scaling_method,
-                        asym=mamba_options.asym, qbit=mamba_options.ssm_qbit,
+                        asym=mamba_options.asym,
+                        qbit=mamba_options.ssm_qbit,
                         num_threads=self.num_threads,
                     )
                 else:
@@ -2997,9 +3631,13 @@ class _KVWeaveCodec:
                 ssm_payload = b"\x00" + self._tensor_bytes(split.ssm)
             return self.pack_mamba_payloads(conv_payload, ssm_payload)
         if attention_plane_layout == AttentionPlaneLayout.FUSED_KV:
-            return self.serialize_fused_tensor(raw_chunk, attention_layer_ids=attention_layer_ids)
+            return self.serialize_fused_tensor(
+                raw_chunk, attention_layer_ids=attention_layer_ids
+            )
         if attention_layer_ids is not None:
-            return self.serialize_tensor(raw_chunk, attention_layer_ids=attention_layer_ids)
+            return self.serialize_tensor(
+                raw_chunk, attention_layer_ids=attention_layer_ids
+            )
         return self.serialize_tensor(raw_chunk)
 
     def encode_chunk_into(
@@ -3024,12 +3662,17 @@ class _KVWeaveCodec:
         """
         if destination.dtype != torch.uint8 or not destination.is_contiguous():
             raise ValueError("destination must be a contiguous torch.uint8 tensor")
-        if mamba_layout is None and attention_plane_layout == AttentionPlaneLayout.FUSED_KV:
+        if (
+            mamba_layout is None
+            and attention_plane_layout == AttentionPlaneLayout.FUSED_KV
+        ):
             self._validate_cache_category_dispatch(
                 cache_category, mamba_layout, attention_plane_layout
             )
             written = self.serialize_fused_tensor(
-                raw_chunk, out=destination.view(-1), attention_layer_ids=attention_layer_ids
+                raw_chunk,
+                out=destination.view(-1),
+                attention_layer_ids=attention_layer_ids,
             )
             if isinstance(written, int):
                 return written
@@ -3101,7 +3744,8 @@ class _KVWeaveCodec:
             ssm_quantized = ssm_payload[0] == 1
             ssm_parsed = (
                 _KVWeaveCodec._read_mamba_substate_payload(ssm_payload[1:])
-                if ssm_quantized else None
+                if ssm_quantized
+                else None
             )
             # Older native builds lack two-plane per-token support.
             ssm_direct = (
@@ -3119,8 +3763,8 @@ class _KVWeaveCodec:
                     not is_two_plane
                     or (
                         plane_bytes % ssm_parsed["output_dtype"].itemsize == 0
-                        and ssm_layout.byte_offset
-                        % ssm_parsed["output_dtype"].itemsize == 0
+                        and ssm_layout.byte_offset % ssm_parsed["output_dtype"].itemsize
+                        == 0
                     )
                 )
                 and has_direct_native
@@ -3132,7 +3776,9 @@ class _KVWeaveCodec:
                 query_payload, _key_payload, _value_payload = (
                     self.unpack_conv_qkv_payloads(conv_payload[1:])
                 )
-                conv_query_parsed = _KVWeaveCodec._read_mamba_substate_payload(query_payload)
+                conv_query_parsed = _KVWeaveCodec._read_mamba_substate_payload(
+                    query_payload
+                )
             conv_direct = (
                 self.device == "cpu"
                 and conv_quantized
@@ -3155,20 +3801,38 @@ class _KVWeaveCodec:
                 # back to the original gather-both-then-merge-both path.
                 if self.device == "xpu":
                     conv, ssm = self._decode_mamba_substates_xpu_batched(
-                        conv_payload, ssm_payload, conv_layout, ssm_layout, layers, blocks
+                        conv_payload,
+                        ssm_payload,
+                        conv_layout,
+                        ssm_layout,
+                        layers,
+                        blocks,
                     )
                 else:
                     conv = self._decode_conv_substate(
-                        conv_payload, conv_layout, layers, blocks,
-                        device=self.device, num_threads=self.num_threads,
+                        conv_payload,
+                        conv_layout,
+                        layers,
+                        blocks,
+                        device=self.device,
+                        num_threads=self.num_threads,
                     )
                     ssm = self._decode_mamba_substate(
-                        ssm_payload, ssm_layout, layers, blocks,
-                        device=self.device, num_threads=self.num_threads,
+                        ssm_payload,
+                        ssm_layout,
+                        layers,
+                        blocks,
+                        device=self.device,
+                        num_threads=self.num_threads,
                     )
                 return self.merge_mamba_chunk(
-                    MambaChunkSplit(conv, ssm), mamba_layout, tokens_per_block,
-                    hidden_dim, raw_shape=raw_shape, raw_dtype=raw_dtype, out=out,
+                    MambaChunkSplit(conv, ssm),
+                    mamba_layout,
+                    tokens_per_block,
+                    hidden_dim,
+                    raw_shape=raw_shape,
+                    raw_dtype=raw_dtype,
+                    out=out,
                 )
 
             # At least one substate scatters directly into the opaque page;
@@ -3183,32 +3847,60 @@ class _KVWeaveCodec:
 
             if conv_direct:
                 self._dequantize_mamba_conv_qkv_direct_into(
-                    conv_payload[1:], conv_layout, tokens_per_block, target,
+                    conv_payload[1:],
+                    conv_layout,
+                    tokens_per_block,
+                    target,
                     num_threads=self.num_threads,
                 )
             else:
                 conv = self._decode_conv_substate(
-                    conv_payload, conv_layout, layers, blocks,
-                    device=self.device, num_threads=self.num_threads,
+                    conv_payload,
+                    conv_layout,
+                    layers,
+                    blocks,
+                    device=self.device,
+                    num_threads=self.num_threads,
                 )
                 self.write_mamba_substate_into(
-                    conv, conv_layout, target, layers, blocks, tokens_per_block,
-                    hidden_dim, planes, raw_dtype,
+                    conv,
+                    conv_layout,
+                    target,
+                    layers,
+                    blocks,
+                    tokens_per_block,
+                    hidden_dim,
+                    planes,
+                    raw_dtype,
                 )
 
             if ssm_direct:
                 self._dequantize_mamba_ssm_direct_into_parsed(
-                    ssm_parsed, ssm_layout, tokens_per_block, target,
+                    ssm_parsed,
+                    ssm_layout,
+                    tokens_per_block,
+                    target,
                     num_threads=self.num_threads,
                 )
             else:
                 ssm = self._decode_mamba_substate(
-                    ssm_payload, ssm_layout, layers, blocks,
-                    device=self.device, num_threads=self.num_threads,
+                    ssm_payload,
+                    ssm_layout,
+                    layers,
+                    blocks,
+                    device=self.device,
+                    num_threads=self.num_threads,
                 )
                 self.write_mamba_substate_into(
-                    ssm, ssm_layout, target, layers, blocks, tokens_per_block,
-                    hidden_dim, planes, raw_dtype,
+                    ssm,
+                    ssm_layout,
+                    target,
+                    layers,
+                    blocks,
+                    tokens_per_block,
+                    hidden_dim,
+                    planes,
+                    raw_dtype,
                 )
 
             # ``target`` is an opaque page view. Its bytes already contain
@@ -3216,7 +3908,9 @@ class _KVWeaveCodec:
             # numerically would corrupt fp32 SSM bytes when the page dtype is
             # fp16 (the normal Qwen3.5 layout).
             return target
-        destination = out if out is not None else torch.empty(raw_shape, dtype=raw_dtype)
+        destination = (
+            out if out is not None else torch.empty(raw_shape, dtype=raw_dtype)
+        )
         if destination.shape != raw_shape or destination.dtype != raw_dtype:
             raise ValueError("out must match raw_shape and raw_dtype")
         if attention_plane_layout == AttentionPlaneLayout.FUSED_KV:

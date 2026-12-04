@@ -39,6 +39,7 @@ class AttentionPlaneLayout(Enum):
     MLA = "mla"
     UNKNOWN = "unknown"
 
+
 # Fallback model text-config, used when MODEL_PATH/MODEL are unset or the
 # model's config.json is missing the fields KVWeave needs. Mirrors
 # Qwen3.5-9B's known text_config geometry.
@@ -142,9 +143,7 @@ def _env_scaling_method(name: str, default: str) -> str:
 def _env_attention_qbit() -> int:
     qbit = int(os.environ.get("LMCACHE_MP_KVWEAVE_QBIT", "4"))
     if qbit not in {4, 8}:
-        raise ValueError(
-            f"LMCACHE_MP_KVWEAVE_QBIT={qbit!r} is not one of [4, 8]"
-        )
+        raise ValueError(f"LMCACHE_MP_KVWEAVE_QBIT={qbit!r} is not one of [4, 8]")
     return qbit
 
 
@@ -157,7 +156,9 @@ def _env_device(name: str = "LMCACHE_MP_KVWEAVE_QUANT_DEVICE") -> str:
     return value
 
 
-def _env_kv_fp8_dtype(name: str = "LMCACHE_MP_KVWEAVE_KV_CACHE_DTYPE") -> torch.dtype | None:
+def _env_kv_fp8_dtype(
+    name: str = "LMCACHE_MP_KVWEAVE_KV_CACHE_DTYPE",
+) -> torch.dtype | None:
     """Resolve the fp8 format of the engine's KV cache, or ``None`` for a float KV cache.
 
     vLLM stores an fp8 KV cache as plain ``uint8`` tensors, so the tensor dtype alone
@@ -198,9 +199,7 @@ def _env_num_threads(num_groups: int) -> int:
     """
     num_threads = int(os.environ.get("LMCACHE_MP_KVWEAVE_NUM_THREADS", "4"))
     if num_threads < 1:
-        raise ValueError(
-            f"LMCACHE_MP_KVWEAVE_NUM_THREADS={num_threads!r} must be >= 1"
-        )
+        raise ValueError(f"LMCACHE_MP_KVWEAVE_NUM_THREADS={num_threads!r} must be >= 1")
     if num_groups < _FEW_GROUPS_THRESHOLD:
         num_threads *= 2
     return num_threads
@@ -232,13 +231,17 @@ class SvdOptions:
             max_sweeps=int(os.environ.get(prefix + "MAX_SWEEPS", "20")),
         )
         if opts.weights not in {"none", "diag"}:
-            raise ValueError(f"{prefix}WEIGHTS={opts.weights!r} is not one of ['diag', 'none']")
+            raise ValueError(
+                f"{prefix}WEIGHTS={opts.weights!r} is not one of ['diag', 'none']"
+            )
         return opts
 
 
 def model_layer_types() -> list[str]:
     """Per-layer type list (``linear_attention`` / ``full_attention``) from ``{MODEL_PATH}/{MODEL}/config.json``."""
-    config_path = os.path.join(os.environ.get("MODEL_PATH", ""), os.environ.get("MODEL", ""), "config.json")
+    config_path = os.path.join(
+        os.environ.get("MODEL_PATH", ""), os.environ.get("MODEL", ""), "config.json"
+    )
     with open(config_path) as f:
         config = json.load(f)
     return list(config.get("text_config", config)["layer_types"])
@@ -312,9 +315,7 @@ class MambaCodecOptions:
         both substates are eligible for direct encode. Otherwise they
         retain the pooled split path.
         """
-        _env_scaling_method(
-            "LMCACHE_MP_KVWEAVE_LINEAR_SCALING_METHOD", "per_channel"
-        )
+        _env_scaling_method("LMCACHE_MP_KVWEAVE_LINEAR_SCALING_METHOD", "per_channel")
         for removed in (
             "LMCACHE_MP_KVWEAVE_LINEAR_RH",
             "LMCACHE_MP_KVWEAVE_CONV_RH",
@@ -331,7 +332,9 @@ class MambaCodecOptions:
         )
         ssm_codec = os.environ.get("LMCACHE_MP_KVWEAVE_SSM_CODEC", "default")
         if ssm_codec not in {"default", "svd"}:
-            raise ValueError(f"LMCACHE_MP_KVWEAVE_SSM_CODEC={ssm_codec!r} is not one of ['default', 'svd']")
+            raise ValueError(
+                f"LMCACHE_MP_KVWEAVE_SSM_CODEC={ssm_codec!r} is not one of ['default', 'svd']"
+            )
         text_config = _load_model_text_config()
         conv_qkv_split = ConvQKVSplit(
             key_dim=text_config["linear_key_head_dim"]
@@ -347,12 +350,8 @@ class MambaCodecOptions:
             asym=_env_flag("LMCACHE_MP_KVWEAVE_LINEAR_ASYM", False),
             conv_qbit=int(os.environ.get("LMCACHE_MP_KVWEAVE_CONV_QBIT", "4")),
             ssm_qbit=int(os.environ.get("LMCACHE_MP_KVWEAVE_SSM_QBIT", "4")),
-            conv_quant_enabled=_env_flag(
-                "LMCACHE_MP_KVWEAVE_CONV_QUANT_ENABLED", True
-            ),
-            ssm_quant_enabled=_env_flag(
-                "LMCACHE_MP_KVWEAVE_SSM_QUANT_ENABLED", True
-            ),
+            conv_quant_enabled=_env_flag("LMCACHE_MP_KVWEAVE_CONV_QUANT_ENABLED", True),
+            ssm_quant_enabled=_env_flag("LMCACHE_MP_KVWEAVE_SSM_QUANT_ENABLED", True),
             ssm_direct_quant_enabled=_env_flag(
                 "LMCACHE_MP_KVWEAVE_SSM_DIRECT_QUANT", True
             ),
@@ -417,7 +416,9 @@ class KVWeaveRuntimeConfig:
         """
         enabled = _env_flag("LMCACHE_MP_L1_KVWEAVE_QUANT", False)
         precond_path = os.environ.get("LMCACHE_MP_KVWEAVE_PRECOND_PATH") or None
-        text_config = _load_model_text_config(required=enabled and precond_path is not None)
+        text_config = _load_model_text_config(
+            required=enabled and precond_path is not None
+        )
         return cls(
             enabled=enabled,
             linear_quant_enabled=_env_flag(
@@ -527,11 +528,7 @@ class KVWeaveRuntimeConfig:
         global_conv_dim = split.key_dim * 2 + split.value_dim
         if conv_dim > 0 and conv_dim != global_conv_dim:
             shard, remainder = divmod(global_conv_dim, conv_dim)
-            if (
-                remainder
-                or split.key_dim % shard
-                or split.value_dim % shard
-            ):
+            if remainder or split.key_dim % shard or split.value_dim % shard:
                 logger.warning(
                     "KVWeave: conv_state width %d is not a tensor-parallel shard "
                     "of key_dim*2 + value_dim = %d; keeping configured "
@@ -626,7 +623,13 @@ class KVWeaveCodecConfig:
 
     @staticmethod
     def quantized_bytes(elements: int, qbit: int) -> int:
-        return (elements + 1) // 2 if qbit == 4 else elements if qbit <= 8 else elements * 2
+        return (
+            (elements + 1) // 2
+            if qbit == 4
+            else elements
+            if qbit <= 8
+            else elements * 2
+        )
 
     @classmethod
     def mamba_dtype(cls, dtype_str: str) -> torch.dtype:
@@ -642,9 +645,7 @@ class KVWeaveCodecConfig:
         blocks = max(int(shape[1]), 1)
         tail = shape[2:]
         head_dim = max(int(tail[-1]) if tail else 1, 1)
-        middle = max(
-            int(np.prod(tail[:-1])) if len(tail) > 1 else 1, 1
-        )
+        middle = max(int(np.prod(tail[:-1])) if len(tail) > 1 else 1, 1)
         if scaling_method == "per_channel":
             return blocks, middle, head_dim, head_dim
         if scaling_method == "per_token":
@@ -653,9 +654,7 @@ class KVWeaveCodecConfig:
             return blocks * middle, 1, head_dim, blocks * middle
         return blocks, middle, head_dim, 1
 
-    def precond_tensors(
-        self, size: int
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def precond_tensors(self, size: int) -> tuple[torch.Tensor, torch.Tensor]:
         if size <= 0 or size & (size - 1):
             raise ValueError(f"rh requires a power-of-2 transform length, got {size}")
         signs, perm = self.get_pd_matrix(size)
@@ -664,9 +663,7 @@ class KVWeaveCodecConfig:
             torch.as_tensor(perm, dtype=torch.int32).contiguous(),
         )
 
-    def get_pd_matrix(
-        self, hadamard_size: int
-    ) -> tuple[np.ndarray, np.ndarray] | None:
+    def get_pd_matrix(self, hadamard_size: int) -> tuple[np.ndarray, np.ndarray] | None:
         """Return the cached deterministic P/D matrices of one transform size."""
         cached = self._pd_cache.get(hadamard_size)
         if cached is not None:

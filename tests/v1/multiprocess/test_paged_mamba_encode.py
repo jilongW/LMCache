@@ -53,7 +53,9 @@ _SSM = (4, 16, 16)
 _SPLIT = ConvQKVSplit(key_dim=16, value_dim=32)
 
 
-def _build_pages() -> tuple[dict[str, torch.Tensor], tuple[MambaSubStateWireLayout, ...]]:
+def _build_pages() -> tuple[
+    dict[str, torch.Tensor], tuple[MambaSubStateWireLayout, ...]
+]:
     conv_bytes = int(np.prod(_CONV)) * 2
     ssm_bytes = int(np.prod(_SSM)) * 4
     page_bytes = conv_bytes + ssm_bytes + 64
@@ -89,7 +91,9 @@ def _unified(pages: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     }
 
 
-def _gather(pages: dict[str, torch.Tensor], ids: list[int], blocks: int) -> torch.Tensor:
+def _gather(
+    pages: dict[str, torch.Tensor], ids: list[int], blocks: int
+) -> torch.Tensor:
     """Raw chunk [2, layers, blocks * block, hs] fp16, assembled block by block."""
     hidden = pages["layer_0"].shape[-1]
     chunk = torch.empty(2, _LAYERS, blocks * _BLOCK, hidden, dtype=torch.float16)
@@ -130,8 +134,13 @@ def test_paged_mamba_encode_matches_gather_then_encode(
         conv_qkv_split=_SPLIT,
     )
     codec = KVWeaveCodec(
-        {"device": "xpu", "num_kv_heads": 1, "head_dim": 8, "qbit": 4,
-         "paged_direct_encode": True}
+        {
+            "device": "xpu",
+            "num_kv_heads": 1,
+            "head_dim": 8,
+            "qbit": 4,
+            "paged_direct_encode": True,
+        }
     )
     source = prepare_paged_mamba_source(_unified(pages))
     assert source is not None
@@ -158,8 +167,13 @@ def test_paged_mamba_encode_matches_gather_then_encode(
 def test_paged_mamba_is_ineligible_when_a_substate_is_not_quantized() -> None:
     _, layout = _build_pages()
     codec = KVWeaveCodec(
-        {"device": "xpu", "num_kv_heads": 1, "head_dim": 8, "qbit": 4,
-         "paged_direct_encode": True}
+        {
+            "device": "xpu",
+            "num_kv_heads": 1,
+            "head_dim": 8,
+            "qbit": 4,
+            "paged_direct_encode": True,
+        }
     )
     base = MambaCodecOptions(
         conv_scaling_method="per_token",
@@ -207,7 +221,11 @@ def _substate_bytes(
 @pytest.mark.parametrize("skip_blocks", [0, 1])
 @pytest.mark.parametrize(
     ("conv_method", "ssm_method"),
-    [("per_token", "per_token"), ("per_channel", "per_channel"), ("per_channel", "per_token")],
+    [
+        ("per_token", "per_token"),
+        ("per_channel", "per_channel"),
+        ("per_channel", "per_token"),
+    ],
 )
 def test_paged_mamba_decode_matches_dense_decode_and_keeps_other_bytes(
     blocks: int, skip_blocks: int, conv_method: str, ssm_method: str
@@ -222,8 +240,13 @@ def test_paged_mamba_decode_matches_dense_decode_and_keeps_other_bytes(
         conv_qkv_split=_SPLIT,
     )
     codec = KVWeaveCodec(
-        {"device": "xpu", "num_kv_heads": 1, "head_dim": 8, "qbit": 4,
-         "paged_direct_decode": True}
+        {
+            "device": "xpu",
+            "num_kv_heads": 1,
+            "head_dim": 8,
+            "qbit": 4,
+            "paged_direct_decode": True,
+        }
     )
     assert codec.supports_paged_mamba_decode(layout, options, blocks)
     ids = [4, 1][:blocks]
@@ -235,13 +258,13 @@ def test_paged_mamba_decode_matches_dense_decode_and_keeps_other_bytes(
 
     def blank() -> dict[str, torch.Tensor]:
         # A recognizable value everywhere, so untouched bytes are detectable.
-        return {
-            name: torch.full_like(t, 0.3333) for name, t in source_pages.items()
-        }
+        return {name: torch.full_like(t, 0.3333) for name, t in source_pages.items()}
 
     # Reference: dense decode of the whole chunk, then the baseline scatter.
     reference = blank()
-    dense = codec.decode_chunk("mamba", layout, _BLOCK, chunk.shape, chunk.dtype, payload)
+    dense = codec.decode_chunk(
+        "mamba", layout, _BLOCK, chunk.shape, chunk.dtype, payload
+    )
     _scatter(reference, ids, dense, blocks)
     torch_dev.synchronize()
 
@@ -264,7 +287,8 @@ def test_paged_mamba_decode_matches_dense_decode_and_keeps_other_bytes(
         got = _substate_bytes(target, layout, block)
         if index < skip_blocks:
             assert all(
-                torch.equal(a, b) for a, b in zip(got, _substate_bytes(pristine, layout, block))
+                torch.equal(a, b)
+                for a, b in zip(got, _substate_bytes(pristine, layout, block))
             ), "a skipped block was written"
         else:
             assert all(

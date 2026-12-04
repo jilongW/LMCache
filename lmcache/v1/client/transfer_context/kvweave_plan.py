@@ -69,7 +69,6 @@ def select_kv_caches_by_index(
     }
 
 
-
 @dataclass(frozen=True)
 class GroupTransferPlan:
     """One LMCache group's registration-time constants for gather / scatter.
@@ -157,7 +156,6 @@ class GroupTransferPlan:
         return select_kv_caches_by_index(kv_caches, self.layer_indices)
 
 
-
 _DECODER_LAYER_NAME = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
 
 
@@ -209,7 +207,6 @@ def _attention_plane_layout_for_group(
     if spec.is_fused_packed:
         return AttentionPlaneLayout.FUSED_KV
     return AttentionPlaneLayout.SPLIT_KV
-
 
 
 def _raw_chunk_byte_size(shape: torch.Size, dtype: torch.dtype) -> int:

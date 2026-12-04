@@ -5,6 +5,7 @@ import json
 import pytest
 import torch
 
+from lmcache.v1.common.group_view import MambaSubStateWireLayout
 from lmcache.v1.distributed.api import MemoryLayoutDesc
 from lmcache.v1.distributed.serde.kvweave.kvweave_config import (
     AttentionPlaneLayout,
@@ -17,7 +18,6 @@ from lmcache.v1.distributed.serde.kvweave.kvweave_serde import (
     MambaChunkSplit,
     _KVWeaveCodec,
 )
-from lmcache.v1.common.group_view import MambaSubStateWireLayout
 
 try:
     from kvweave import kvweave_quant_xpu
@@ -164,7 +164,9 @@ def test_qwen35_fused_attention_uses_independent_head_scales(scaling_method):
     )
     source = torch.randn(2, 8, 16, dtype=torch.float16)
     payload = codec.serialize_fused_tensor(source)
-    parsed = codec._read_fused_header(torch.frombuffer(bytearray(payload), dtype=torch.uint8))
+    parsed = codec._read_fused_header(
+        torch.frombuffer(bytearray(payload), dtype=torch.uint8)
+    )
     restored = torch.empty_like(source)
     codec.deserialize_fused_tensor(
         torch.frombuffer(bytearray(payload), dtype=torch.uint8), restored
@@ -178,8 +180,13 @@ def test_qwen35_fused_attention_uses_independent_head_scales(scaling_method):
 @pytest.mark.parametrize("precond", [False, True])
 def test_qwen35_fused_attention_direct_matches_split_path(scaling_method, precond):
     settings = dict(
-        num_kv_heads=4, head_dim=256, block_size=64, scaling_method=scaling_method,
-        rh=True, asym=True, precond=precond,
+        num_kv_heads=4,
+        head_dim=256,
+        block_size=64,
+        scaling_method=scaling_method,
+        rh=True,
+        asym=True,
+        precond=precond,
     )
     direct = _codec(**settings)
     split = _codec(**settings, fused_direct_quant=False)
@@ -264,7 +271,9 @@ def test_xpu_qwen35_fused_attention_estimate_covers_payload():
 
     payload = codec.serialize_fused_tensor(source)
     restored = torch.empty_like(source)
-    codec.deserialize_fused_tensor(torch.tensor(list(payload), dtype=torch.uint8), restored)
+    codec.deserialize_fused_tensor(
+        torch.tensor(list(payload), dtype=torch.uint8), restored
+    )
 
     assert payload[:4] == b"KVW6"
     assert codec.estimate_fused_serialized_size(layout) >= len(payload)
@@ -471,7 +480,9 @@ def test_tp2_split_attention_shard_encodes_after_localization(monkeypatch):
         _KVWeaveCodec(kwargs).encode_chunk("attention", None, 64, None, source)
 
     local = config.localized_to_shard(2 * 256, 0)
-    codec = _KVWeaveCodec({**local.attention_codec_kwargs, "device": "cpu", "rh": False})
+    codec = _KVWeaveCodec(
+        {**local.attention_codec_kwargs, "device": "cpu", "rh": False}
+    )
     payload = codec.encode_chunk("attention", None, 64, None, source)
     restored = codec.decode_chunk(
         "attention",
@@ -634,13 +645,18 @@ def test_estimate_mamba_serialized_size_is_a_real_upper_bound_for_split_conv():
     conv = torch.randn(layers, 1, *conv_shape, dtype=conv_dtype)
     ssm = torch.randn(layers, 1, *ssm_shape, dtype=ssm_dtype)
     raw = _KVWeaveCodec.merge_mamba_chunk(
-        MambaChunkSplit(conv, ssm), layouts, block_size, hidden_dim,
-        raw_shape=torch.Size([layers, block_size, hidden_dim]), raw_dtype=conv_dtype,
+        MambaChunkSplit(conv, ssm),
+        layouts,
+        block_size,
+        hidden_dim,
+        raw_shape=torch.Size([layers, block_size, hidden_dim]),
+        raw_dtype=conv_dtype,
     )
     options = MambaCodecOptions(
         conv_scaling_method="per_channel",
         ssm_scaling_method="per_channel",
-        asym=True, conv_qkv_split=ConvQKVSplit(key_dim=2048, value_dim=2048),
+        asym=True,
+        conv_qkv_split=ConvQKVSplit(key_dim=2048, value_dim=2048),
     )
     codec = _KVWeaveCodec()
 
@@ -687,9 +703,13 @@ def test_estimate_mamba_serialized_size_compression_ratio_qwen35_9b():
     )
     raw_layout = MemoryLayoutDesc([torch.Size([layers, tokens, 1])], [conv_dtype])
 
-    true_content_size = layers * blocks * (
-        torch.Size(conv_shape).numel() * conv_dtype.itemsize
-        + torch.Size(ssm_shape).numel() * ssm_dtype.itemsize
+    true_content_size = (
+        layers
+        * blocks
+        * (
+            torch.Size(conv_shape).numel() * conv_dtype.itemsize
+            + torch.Size(ssm_shape).numel() * ssm_dtype.itemsize
+        )
     )
     # Sanity-check against the real (engine_group_id=0) registration log from
     # the two-waves smoke test this geometry was reverse-engineered from.
@@ -761,9 +781,24 @@ def test_estimate_mamba_serialized_size_compression_ratio_qwen35_9b():
         return quantized_size, raw_size
 
     for name, shape, dtype_str, scaling in (
-        ("conv.query", (layers, blocks, 3, conv_qkv_split.key_dim), str(conv_dtype), "per_channel"),
-        ("conv.key", (layers, blocks, 3, conv_qkv_split.key_dim), str(conv_dtype), "per_channel"),
-        ("conv.value", (layers, blocks, 3, conv_qkv_split.value_dim), str(conv_dtype), "per_channel"),
+        (
+            "conv.query",
+            (layers, blocks, 3, conv_qkv_split.key_dim),
+            str(conv_dtype),
+            "per_channel",
+        ),
+        (
+            "conv.key",
+            (layers, blocks, 3, conv_qkv_split.key_dim),
+            str(conv_dtype),
+            "per_channel",
+        ),
+        (
+            "conv.value",
+            (layers, blocks, 3, conv_qkv_split.value_dim),
+            str(conv_dtype),
+            "per_channel",
+        ),
         ("ssm", (layers, blocks, *ssm_shape), str(ssm_dtype), "per_channel"),
     ):
         q, r = _debug_substate_sizes(shape, dtype_str, scaling, 4)
@@ -788,17 +823,31 @@ def _qwen35_mamba_geometry():
         MambaSubStateWireLayout(0, 0, str(torch.float16), (3, 8192)),
         MambaSubStateWireLayout(0, 0, str(torch.float32), (32, 128, 128)),
     )
-    raw_layout = MemoryLayoutDesc([torch.Size([layers, block_size, 1])], [torch.float16])
+    raw_layout = MemoryLayoutDesc(
+        [torch.Size([layers, block_size, 1])], [torch.float16]
+    )
     return raw_layout, layouts, block_size, ConvQKVSplit(key_dim=2048, value_dim=4096)
 
 
 def test_mamba_codec_options_select_svd_from_env(monkeypatch):
     from lmcache.v1.distributed.serde.kvweave.kvweave_config import SvdOptions
 
-    for name in ("CODEC", "SVD_WEIGHTS", "SVD_WEIGHTS_PATH", "SVD_BUDGET_BITS", "SVD_R_MAX", "SVD_EPS_ABS", "SVD_MAX_SWEEPS"):
+    for name in (
+        "CODEC",
+        "SVD_WEIGHTS",
+        "SVD_WEIGHTS_PATH",
+        "SVD_BUDGET_BITS",
+        "SVD_R_MAX",
+        "SVD_EPS_ABS",
+        "SVD_MAX_SWEEPS",
+    ):
         monkeypatch.delenv(f"LMCACHE_MP_KVWEAVE_SSM_{name}", raising=False)
     options = MambaCodecOptions.from_env()
-    assert options.ssm_codec == "default" and options.ssm_svd is None and options.ssm_layer_ids is None
+    assert (
+        options.ssm_codec == "default"
+        and options.ssm_svd is None
+        and options.ssm_layer_ids is None
+    )
 
     monkeypatch.setenv("LMCACHE_MP_KVWEAVE_SSM_CODEC", "svd")
     monkeypatch.setenv("LMCACHE_MP_KVWEAVE_SSM_SVD_WEIGHTS", "none")
@@ -808,7 +857,9 @@ def test_mamba_codec_options_select_svd_from_env(monkeypatch):
     assert options.ssm_codec == "svd"
     assert options.ssm_svd == SvdOptions(budget_bits=2.3, r_max=64, weights="none")
 
-    monkeypatch.setenv("LMCACHE_MP_KVWEAVE_SSM_SVD_WEIGHTS", "diag")   # empty path = the table bundled with kvweave
+    monkeypatch.setenv(
+        "LMCACHE_MP_KVWEAVE_SSM_SVD_WEIGHTS", "diag"
+    )  # empty path = the table bundled with kvweave
     assert MambaCodecOptions.from_env().ssm_svd.weights_path == ""
     monkeypatch.setenv("LMCACHE_MP_KVWEAVE_SSM_CODEC", "bogus")
     with pytest.raises(ValueError, match="SSM_CODEC"):
@@ -818,22 +869,45 @@ def test_mamba_codec_options_select_svd_from_env(monkeypatch):
 def test_estimate_mamba_serialized_size_svd_follows_the_budget():
     """The spectral ssm payload never exceeds its bit budget, so the estimate scales with the budget and (at the default
     3.15 bit) stays below the q4 estimate; the q4 estimate is unchanged by the new parameter."""
-    pytest.importorskip("kvweave.gdn")   # the estimate uses kvweave.gdn.format.framed_upper_bound
+    pytest.importorskip(
+        "kvweave.gdn"
+    )  # the estimate uses kvweave.gdn.format.framed_upper_bound
     from lmcache.v1.distributed.serde.kvweave.kvweave_config import SvdOptions
 
     raw_layout, layouts, block_size, split = _qwen35_mamba_geometry()
-    common = dict(conv_qkv_split=split, scaling_methods=("per_token", "per_token"), qbits=(4, 4))
-    q4 = _KVWeaveCodec.estimate_mamba_serialized_size(raw_layout, layouts, block_size, **common)
-    assert q4 == _KVWeaveCodec.estimate_mamba_serialized_size(raw_layout, layouts, block_size, ssm_svd=None, **common)
+    common = dict(
+        conv_qkv_split=split, scaling_methods=("per_token", "per_token"), qbits=(4, 4)
+    )
+    q4 = _KVWeaveCodec.estimate_mamba_serialized_size(
+        raw_layout, layouts, block_size, **common
+    )
+    assert q4 == _KVWeaveCodec.estimate_mamba_serialized_size(
+        raw_layout, layouts, block_size, ssm_svd=None, **common
+    )
     low = _KVWeaveCodec.estimate_mamba_serialized_size(
-        raw_layout, layouts, block_size, ssm_svd=SvdOptions(budget_bits=2.3, weights="none"), **common)
+        raw_layout,
+        layouts,
+        block_size,
+        ssm_svd=SvdOptions(budget_bits=2.3, weights="none"),
+        **common,
+    )
     mid = _KVWeaveCodec.estimate_mamba_serialized_size(
-        raw_layout, layouts, block_size, ssm_svd=SvdOptions(budget_bits=3.15, weights="none"), **common)
+        raw_layout,
+        layouts,
+        block_size,
+        ssm_svd=SvdOptions(budget_bits=3.15, weights="none"),
+        **common,
+    )
     assert low < mid < q4
     ssm_elements = 8 * 32 * 128 * 128
-    assert mid >= ssm_elements * 3.15 / 8                      # covers the budget itself
+    assert mid >= ssm_elements * 3.15 / 8  # covers the budget itself
     # ssm_quant_enabled=False sizes the raw branch, whatever the codec
     off = _KVWeaveCodec.estimate_mamba_serialized_size(
-        raw_layout, layouts, block_size, quant_enabled=(True, False),
-        ssm_svd=SvdOptions(budget_bits=3.15, weights="none"), **common)
+        raw_layout,
+        layouts,
+        block_size,
+        quant_enabled=(True, False),
+        ssm_svd=SvdOptions(budget_bits=3.15, weights="none"),
+        **common,
+    )
     assert off > q4

@@ -40,7 +40,9 @@ except ImportError:
     kvweave_quant_xpu = None
 
 
-def _make_chunk(layers: int, tokens: int, hidden: int, dtype: torch.dtype) -> torch.Tensor:
+def _make_chunk(
+    layers: int, tokens: int, hidden: int, dtype: torch.dtype
+) -> torch.Tensor:
     gen = torch.Generator().manual_seed(1234)
     x = torch.randn(layers, tokens, hidden, generator=gen)
     channel_scale = torch.rand(1, 1, hidden, generator=gen) * 4 + 0.05
@@ -84,7 +86,9 @@ def _acc_str(acc: dict) -> str:
 
 def _decode(codec, payload: bytes, like: torch.Tensor) -> torch.Tensor:
     decoded = torch.empty_like(like)
-    codec.deserialize_fused_tensor(torch.frombuffer(bytearray(payload), dtype=torch.uint8), decoded)
+    codec.deserialize_fused_tensor(
+        torch.frombuffer(bytearray(payload), dtype=torch.uint8), decoded
+    )
     return decoded
 
 
@@ -100,8 +104,10 @@ def _sizes(raw: torch.Tensor, old_bytes: int, new_bytes: int | None) -> dict:
 
 
 def _size_str(s: dict) -> str:
-    new = "n/a" if s["new_bytes"] is None else (
-        f"{s['new_bytes'] / 2**20:.3f}MB ({s['new_ratio']:.2f}x)"
+    new = (
+        "n/a"
+        if s["new_bytes"] is None
+        else (f"{s['new_bytes'] / 2**20:.3f}MB ({s['new_ratio']:.2f}x)")
     )
     return (
         f"raw={s['raw_bytes'] / 2**20:.3f}MB old={s['old_bytes'] / 2**20:.3f}MB "
@@ -130,7 +136,15 @@ def _xpu_available() -> bool:
 
 
 def _run_per_tensor(
-    args, device, dtype_name, codec, native, raw, header, qbit, threads,
+    args,
+    device,
+    dtype_name,
+    codec,
+    native,
+    raw,
+    header,
+    qbit,
+    threads,
 ) -> dict:
     """per_tensor has no head split and no direct kernel: time the codec's only path."""
     layers, tokens, hidden = raw.shape
@@ -139,11 +153,21 @@ def _run_per_tensor(
 
     def quant():
         return native.kvweave_serialize_chunk_state(
-            raw.view(-1), header, KVWeaveCodecConfig.next_scale_id(),
-            qbit=qbit, blocks_num=max(1, tokens // codec.block_size),
-            block_size=codec.block_size, head_num=head_num, head_dim=head_dim,
-            num_layers=layers, rh=False, asym=False, scaling_method="per_tensor",
-            signs=None, perm=None, num_threads=threads,
+            raw.view(-1),
+            header,
+            KVWeaveCodecConfig.next_scale_id(),
+            qbit=qbit,
+            blocks_num=max(1, tokens // codec.block_size),
+            block_size=codec.block_size,
+            head_num=head_num,
+            head_dim=head_dim,
+            num_layers=layers,
+            rh=False,
+            asym=False,
+            scaling_method="per_tensor",
+            signs=None,
+            perm=None,
+            num_threads=threads,
         )
 
     acc = _accuracy(raw, _decode(codec, bytes(quant()), raw), qbit)
@@ -151,7 +175,9 @@ def _run_per_tensor(
     t_quant = _median_ms(quant, args.iters, args.warmup)
     payload = torch.frombuffer(bytearray(bytes(quant())), dtype=torch.uint8)
     dst = torch.empty_like(raw)
-    t_dq_old = _median_ms(lambda: codec.deserialize_fused_tensor(payload, dst), args.iters, args.warmup)
+    t_dq_old = _median_ms(
+        lambda: codec.deserialize_fused_tensor(payload, dst), args.iters, args.warmup
+    )
     print(
         f"{device:<3} {dtype_name:<8} {'per_tensor':<11} rh=0 asym=0 precond=0 "
         f"qbit={qbit} thr={threads:<2} | old split=  0.000 quant={t_quant:8.3f} "
@@ -161,24 +187,52 @@ def _run_per_tensor(
         flush=True,
     )
     return dict(
-        device=device, dtype=dtype_name, method="per_tensor", rh=False, asym=False,
-        precond=False, qbit=qbit, threads=threads, t_split=0.0, t_quant=t_quant,
-        t_old=t_quant, t_new=None, speedup=None, t_dq_old=t_dq_old, t_dq_new=None,
-        dq_speedup=None, dq_equal=None, **sizes, **acc,
+        device=device,
+        dtype=dtype_name,
+        method="per_tensor",
+        rh=False,
+        asym=False,
+        precond=False,
+        qbit=qbit,
+        threads=threads,
+        t_split=0.0,
+        t_quant=t_quant,
+        t_old=t_quant,
+        t_new=None,
+        speedup=None,
+        t_dq_old=t_dq_old,
+        t_dq_new=None,
+        dq_speedup=None,
+        dq_equal=None,
+        **sizes,
+        **acc,
     )
 
 
 def run_case(
-    args, device: str, dtype_name: str, method: str, rh: bool, asym: bool,
-    precond: bool, qbit: int, threads: int,
+    args,
+    device: str,
+    dtype_name: str,
+    method: str,
+    rh: bool,
+    asym: bool,
+    precond: bool,
+    qbit: int,
+    threads: int,
 ) -> dict:
     layers, tokens = args.layers, args.tokens
     hidden = 2 * args.kv_heads * args.head_dim
     dtype = getattr(torch, dtype_name)
     native = kvweave_quant if device == "cpu" else kvweave_quant_xpu
     settings = dict(
-        qbit=qbit, scaling_method=method, rh=rh, asym=asym, precond=precond,
-        num_threads=threads, num_kv_heads=args.kv_heads, head_dim=args.head_dim,
+        qbit=qbit,
+        scaling_method=method,
+        rh=rh,
+        asym=asym,
+        precond=precond,
+        num_threads=threads,
+        num_kv_heads=args.kv_heads,
+        head_dim=args.head_dim,
         device=device,
     )
     codec = KVWeaveCodec(settings)
@@ -195,31 +249,57 @@ def run_case(
     header_len = len(KVWeaveCodecConfig.MAGIC_QUANT_FUSED) + 5 + 4 * raw.dim()
     header = reference[:header_len]
     if method == "per_tensor":
-        return _run_per_tensor(args, device, dtype_name, codec, native, raw, header, qbit, threads)
+        return _run_per_tensor(
+            args, device, dtype_name, codec, native, raw, header, qbit, threads
+        )
     split_out = torch.empty(layers * head_num, tokens, head_dim, dtype=dtype)
     out_buf = torch.empty(len(reference) + 4096, dtype=torch.uint8)
 
     def old_split():
-        kvweave_quant.kvweave_split_fused_heads(raw, head_num, head_dim, threads, split_out)
+        kvweave_quant.kvweave_split_fused_heads(
+            raw, head_num, head_dim, threads, split_out
+        )
 
     def old_quant():
         return native.kvweave_serialize_chunk_state(
-            split_out.view(-1), header, KVWeaveCodecConfig.next_scale_id(),
-            qbit=qbit, blocks_num=max(1, tokens // codec.block_size),
-            block_size=codec.block_size, head_num=head_num, head_dim=head_dim,
-            num_layers=layers * head_num, rh=rh, asym=asym, scaling_method=method,
-            signs=signs, perm=perm, num_threads=threads,
+            split_out.view(-1),
+            header,
+            KVWeaveCodecConfig.next_scale_id(),
+            qbit=qbit,
+            blocks_num=max(1, tokens // codec.block_size),
+            block_size=codec.block_size,
+            head_num=head_num,
+            head_dim=head_dim,
+            num_layers=layers * head_num,
+            rh=rh,
+            asym=asym,
+            scaling_method=method,
+            signs=signs,
+            perm=perm,
+            num_threads=threads,
         )
 
     def new_direct(out=None):
         return native.kvweave_serialize_fused_chunk_direct(
-            raw, header, qbit, head_num, head_dim, rh=rh, asym=asym,
-            scaling_method=method, signs=signs, perm=perm, num_threads=threads, out=out,
+            raw,
+            header,
+            qbit,
+            head_num,
+            head_dim,
+            rh=rh,
+            asym=asym,
+            scaling_method=method,
+            signs=signs,
+            perm=perm,
+            num_threads=threads,
+            out=out,
         )
 
     old_split()
     written = new_direct(out_buf)
-    payload = torch.frombuffer(bytearray(bytes(out_buf[:written].numpy())), dtype=torch.uint8)
+    payload = torch.frombuffer(
+        bytearray(bytes(out_buf[:written].numpy())), dtype=torch.uint8
+    )
     decoded_new = torch.empty_like(raw)
     decoded_old = torch.empty_like(raw)
     codec.deserialize_fused_tensor(payload, decoded_new)
@@ -233,9 +313,15 @@ def run_case(
     t_new = _median_ms(lambda: new_direct(out_buf), args.iters, args.warmup)
     t_old = t_split + t_quant
     t_dq_old = _median_ms(
-        lambda: old_codec.deserialize_fused_tensor(payload, decoded_old), args.iters, args.warmup)
+        lambda: old_codec.deserialize_fused_tensor(payload, decoded_old),
+        args.iters,
+        args.warmup,
+    )
     t_dq_new = _median_ms(
-        lambda: codec.deserialize_fused_tensor(payload, decoded_new), args.iters, args.warmup)
+        lambda: codec.deserialize_fused_tensor(payload, decoded_new),
+        args.iters,
+        args.warmup,
+    )
     print(
         f"{device:<3} {dtype_name:<8} {method:<11} rh={int(rh)} asym={int(asym)} "
         f"precond={int(precond)} qbit={qbit} thr={threads:<2} | "
@@ -246,19 +332,35 @@ def run_case(
         flush=True,
     )
     return dict(
-        device=device, dtype=dtype_name, method=method, rh=rh, asym=asym,
-        precond=precond, qbit=qbit, threads=threads, t_split=t_split,
-        t_quant=t_quant, t_old=t_old, t_new=t_new, speedup=t_old / t_new,
-        t_dq_old=t_dq_old, t_dq_new=t_dq_new, dq_speedup=t_dq_old / t_dq_new,
-        dq_equal=dq_equal, **sizes, **acc,
+        device=device,
+        dtype=dtype_name,
+        method=method,
+        rh=rh,
+        asym=asym,
+        precond=precond,
+        qbit=qbit,
+        threads=threads,
+        t_split=t_split,
+        t_quant=t_quant,
+        t_old=t_old,
+        t_new=t_new,
+        speedup=t_old / t_new,
+        t_dq_old=t_dq_old,
+        t_dq_new=t_dq_new,
+        dq_speedup=t_dq_old / t_dq_new,
+        dq_equal=dq_equal,
+        **sizes,
+        **acc,
     )
 
 
 def _print_summary(rows: list[dict]) -> None:
     if not rows:
         return
-    print("\n=== summary (enc/dec old = split path, new = fused direct; "
-          "accuracy = new decode vs original input) ===")
+    print(
+        "\n=== summary (enc/dec old = split path, new = fused direct; "
+        "accuracy = new decode vs original input) ==="
+    )
     print(
         f"{'dev':<4}{'dtype':<10}{'method':<12}{'rh':>3}{'asym':>5}{'pc':>4}{'qbit':>5}"
         f"{'thr':>5}{'enc old':>9}{'enc new':>9}{'enc x':>8}"
@@ -295,15 +397,17 @@ def _print_summary(rows: list[dict]) -> None:
                 f"min={min(speedups):.2f}x max={max(speedups):.2f}x"
             )
     mismatched = [r for r in rows if r["dq_equal"] is False]
-    print(f"decode new vs old identical: {sum(r['dq_equal'] is True for r in rows)} YES, "
-          f"{len(mismatched)} NO")
+    print(
+        f"decode new vs old identical: {sum(r['dq_equal'] is True for r in rows)} YES, "
+        f"{len(mismatched)} NO"
+    )
     bad = [r for r in rows if not r["acc_ok"]]
     print(
         f"accuracy (rel_mse < {_MAX_REL_MSE}): {len(bad)} BAD of {len(rows)}, "
         f"worst rel_mse per qbit: "
         + ", ".join(
             f"{q}bit={max(r['rel_mse'] for r in rows if r['qbit'] == q):.4e}"
-            for q in sorted({r['qbit'] for r in rows})
+            for q in sorted({r["qbit"] for r in rows})
         )
     )
 
@@ -346,7 +450,9 @@ def main() -> None:
 
     devices = _csv(args.devices)
     if "xpu" in devices and not _xpu_available():
-        print("xpu: kvweave_quant_xpu direct kernel or XPU device unavailable, skipping")
+        print(
+            "xpu: kvweave_quant_xpu direct kernel or XPU device unavailable, skipping"
+        )
         devices = [d for d in devices if d != "xpu"]
     print(
         f"shape L={args.layers} T={args.tokens} kv_heads={args.kv_heads} "
@@ -354,7 +460,16 @@ def main() -> None:
     )
     rows = []
     seen_per_tensor = set()
-    for device, dtype_name, method, rh, asym, precond, qbit, threads in itertools.product(
+    for (
+        device,
+        dtype_name,
+        method,
+        rh,
+        asym,
+        precond,
+        qbit,
+        threads,
+    ) in itertools.product(
         devices,
         _csv(args.dtypes),
         _csv(args.methods),
@@ -374,7 +489,9 @@ def main() -> None:
                 continue
             seen_per_tensor.add(key)
             rh = asym = precond = False
-        rows.append(run_case(args, device, dtype_name, method, rh, asym, precond, qbit, threads))
+        rows.append(
+            run_case(args, device, dtype_name, method, rh, asym, precond, qbit, threads)
+        )
     _print_summary(rows)
 
 
