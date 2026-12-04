@@ -1061,6 +1061,9 @@ class EngineDrivenTransferContext(TransferContext):
                         f"sizes (lcm {local_lcm})"
                     )
                 chunk_tokens = lmcache_chunk_tokens
+            # Route planning below derives each group's tokens per block from
+            # the chunk size, so it must be set before the plan, not after.
+            self._chunk_tokens = chunk_tokens
             layer_names = list(kv_caches)
             # Per kernel group: (shape, tokens_per_block) behind its layout, kept
             # for the KVWeave plan below.
