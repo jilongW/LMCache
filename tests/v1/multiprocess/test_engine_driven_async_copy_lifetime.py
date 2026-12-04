@@ -43,6 +43,12 @@ def test_scatter_syncs_before_releasing_dynamically_pinned_chunks() -> None:
         c.is_pinned.return_value = False
         c.pin_memory.return_value = c
         c.data_ptr.return_value = 0
+        # Describe a valid chunk for this layout (2 x 2 layers x 16 tokens x 16
+        # content, fp32) so the raw-transfer extent check lets it through.
+        c.device.type = "cpu"
+        c.is_contiguous.return_value = True
+        c.dtype = torch.float32
+        c.numel.return_value = 2 * 2 * 16 * 16
         return c
 
     chunks = [_unpinned_chunk()]
