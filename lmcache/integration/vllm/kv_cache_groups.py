@@ -387,26 +387,54 @@ def _mamba_real_layout_wire(
             :func:`_cache_spec_category` before calling this).
 
     Returns:
-        The ``(conv, ssm)`` byte layout as msgspec-friendly
+        The ``(conv, ssm)`` byte layout (``ssm`` zero bytes long for a
+        single-state spec) as msgspec-friendly
         ``MambaSubStateWireLayout`` structs (offset, length, ``str(dtype)``),
         or ``None`` if ``spec`` does not declare ``shapes``/``dtypes`` (e.g. a
-        minimal test double, or a future spec kind reusing the "mamba"
-        category without per-sub-state layout).
+        minimal test double, a spec with neither one nor two sub-states, or a
+        future spec kind reusing the "mamba" category without per-sub-state
+        layout).
 
     Raises:
-        ValueError: If ``spec`` declares ``shapes``/``dtypes`` but not exactly
-            two sub-states, or their combined real bytes exceed the page size.
+        ValueError: If the two sub-states' combined real bytes exceed the
+            page size.
     """
     shapes = getattr(spec, "shapes", None)
     dtypes = getattr(spec, "dtypes", None)
     if shapes is None or dtypes is None:
         return None
-    if len(shapes) != 2 or len(dtypes) != 2:
-        raise ValueError(
-            f"expected a Mamba spec with exactly 2 sub-states "
-            f"(conv_state, ssm_state), got {len(shapes)} shapes and "
-            f"{len(dtypes)} dtypes"
+    if len(shapes) == 1 and len(dtypes) == 1:
+        # A single-state spec (e.g. Qwen4's PLE short conv) is a conv_state
+        # with no ssm_state. It travels as ``(conv, empty ssm)``: the ssm
+        # sub-state is zero bytes long, which the codec reads as "single
+        # state" (see ``is_single_state_mamba_layout``).
+        conv_dtype = dtypes[0]
+        conv_bytes = (
+            _numel(shapes[0]) * torch.empty((), dtype=conv_dtype).element_size()
         )
+        if conv_bytes > spec.page_size_bytes:
+            raise ValueError(
+                f"Mamba conv_state real bytes ({conv_bytes}) exceed the page "
+                f"size ({spec.page_size_bytes} bytes)"
+            )
+        return (
+            MambaSubStateWireLayout(
+                byte_offset=0,
+                byte_length=conv_bytes,
+                dtype_str=str(conv_dtype),
+                shape=tuple(shapes[0]),
+            ),
+            MambaSubStateWireLayout(
+                byte_offset=conv_bytes,
+                byte_length=0,
+                dtype_str=str(conv_dtype),
+                shape=(0,),
+            ),
+        )
+    if len(shapes) != 2 or len(dtypes) != 2:
+        # Neither (conv_state, ssm_state) nor a lone conv_state: no
+        # per-sub-state layout, so the layer is not quantized.
+        return None
     conv_shape, ssm_shape = shapes
     conv_dtype, ssm_dtype = dtypes
     conv_bytes = _numel(conv_shape) * torch.empty((), dtype=conv_dtype).element_size()

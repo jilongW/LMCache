@@ -2806,6 +2806,10 @@ class _KVWeaveCodec:
         flag, payload = view[0], view[1:]
         if flag == 0:
             dtype = KVWeaveCodecConfig.mamba_dtype(layout.dtype_str)
+            if len(payload) == 0:
+                # A single-state group's empty ssm side (zero bytes long);
+                # torch.frombuffer rejects an empty buffer.
+                return torch.empty((layers, blocks, *layout.shape), dtype=dtype)
             return torch.frombuffer(payload, dtype=dtype).reshape(
                 layers, blocks, *layout.shape
             )
@@ -2855,6 +2859,10 @@ class _KVWeaveCodec:
         flag, payload = view[0], view[1:]
         if flag == 0:
             dtype = KVWeaveCodecConfig.mamba_dtype(layout.dtype_str)
+            if len(payload) == 0:
+                # A single-state group's empty ssm side (zero bytes long);
+                # torch.frombuffer rejects an empty buffer.
+                return torch.empty((layers, blocks, *layout.shape), dtype=dtype)
             return torch.frombuffer(payload, dtype=dtype).reshape(
                 layers, blocks, *layout.shape
             )

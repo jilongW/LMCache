@@ -19,7 +19,7 @@ from __future__ import annotations
 
 # Standard
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, cast
 import re
 
@@ -28,6 +28,7 @@ import torch
 
 from lmcache.v1.common.group_view import (
     EngineGroupInfo,
+    is_single_state_mamba_layout,
 )
 from lmcache.v1.common.kv_format.specs.registry import get_spec_class
 
@@ -36,6 +37,7 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import MemoryLayoutDesc
 from lmcache.v1.distributed.serde.kvweave.kvweave_config import (
     AttentionPlaneLayout,
+    ConvQKVSplit,
     KVWeaveRuntimeConfig,
     MambaCodecOptions,
 )
@@ -262,6 +264,41 @@ def _validate_mamba_conv_split(
         )
 
 
+def _single_state_mamba_options(
+    group_info: EngineGroupInfo, mamba_options: MambaCodecOptions
+) -> MambaCodecOptions:
+    """Per-group options for a single-state Mamba group (conv only, no ssm).
+
+    The environment-resolved ``conv_qkv_split`` describes the GDN conv_state
+    (``key_dim * 2 + value_dim``); a single-state conv such as Qwen4's PLE
+    short conv has its own width and no Q/K/V structure, so it is cut into
+    three arbitrary row blocks of the same quantization granularity (scaling
+    is per channel/token, so the cut does not change the result). The ssm side
+    is empty and stored raw.
+
+    Args:
+        group_info: The single-state group (``mamba_real_layout`` set).
+        mamba_options: The environment-resolved options.
+
+    Returns:
+        A copy of ``mamba_options`` with ssm quantization off and a split that
+        matches the group's conv width.
+
+    Raises:
+        ValueError: The conv width is too small to cut into three blocks.
+    """
+    assert group_info.mamba_real_layout is not None
+    conv_dim = group_info.mamba_real_layout[0].shape[-1]
+    key_dim = conv_dim // 4
+    if key_dim < 1:
+        raise ValueError(f"conv_state last dim ({conv_dim}) is too small to split")
+    return replace(
+        mamba_options,
+        ssm_quant_enabled=False,
+        conv_qkv_split=ConvQKVSplit(key_dim=key_dim, value_dim=conv_dim - 2 * key_dim),
+    )
+
+
 def _decide_group_quantization(
     group_info: EngineGroupInfo | None,
     chunk_shape: torch.Size,
@@ -384,6 +421,10 @@ def _decide_group_quantization(
                 scaling_methods=(
                     mamba_options.conv_scaling_method,
                     mamba_options.ssm_scaling_method,
+            if is_single_state_mamba_layout(mamba_layout):
+                mamba_options = _single_state_mamba_options(
+                    cast(EngineGroupInfo, group_info), mamba_options
+                )
                 ),
                 qbits=(mamba_options.conv_qbit, mamba_options.ssm_qbit),
                 conv_qkv_split=mamba_options.conv_qkv_split,

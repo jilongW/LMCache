@@ -367,20 +367,34 @@ def test_conversion_attention_group_has_no_mamba_real_layout():
     assert group.mamba_real_layout is None
 
 
-def test_conversion_rejects_mamba_layout_with_wrong_substate_count():
-    """A Mamba spec declaring other than exactly 2 sub-states is rejected."""
-    bad_spec = MambaSpecWithLayout(
+def test_conversion_single_state_mamba_layout_has_empty_ssm():
+    """A single-state Mamba spec (e.g. a short conv) gets ``(conv, empty ssm)``."""
+    spec = MambaSpecWithLayout(
         block_size=16,
         shapes=((3, 6144),),
         dtypes=(torch.float16,),
     )
-    with pytest.raises(ValueError, match="exactly 2 sub-states"):
-        create_engine_group_infos_from_vllm(
-            MockKVCacheConfig(
-                kv_cache_groups=[MockKVCacheGroup(["layer.0"], bad_spec)]
-            ),
-            _same_shape_caches(["layer.0"]),
-        )
+    infos = create_engine_group_infos_from_vllm(
+        MockKVCacheConfig(kv_cache_groups=[MockKVCacheGroup(["layer.0"], spec)]),
+        _same_shape_caches(["layer.0"]),
+    )
+    conv, ssm = infos[0].mamba_real_layout
+    assert (conv.byte_offset, conv.byte_length) == (0, 3 * 6144 * 2)
+    assert (ssm.byte_offset, ssm.byte_length, ssm.shape) == (conv.byte_length, 0, (0,))
+
+
+def test_conversion_mamba_layout_none_for_unsupported_substate_count():
+    """A Mamba spec with neither one nor two sub-states gets no real layout."""
+    spec = MambaSpecWithLayout(
+        block_size=16,
+        shapes=((3, 6144), (2, 4), (1, 1)),
+        dtypes=(torch.float16, torch.float16, torch.float16),
+    )
+    infos = create_engine_group_infos_from_vllm(
+        MockKVCacheConfig(kv_cache_groups=[MockKVCacheGroup(["layer.0"], spec)]),
+        _same_shape_caches(["layer.0"]),
+    )
+    assert infos[0].mamba_real_layout is None
 
 
 def test_conversion_uniform_type_specs_resolve_per_layer():

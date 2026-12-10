@@ -51,6 +51,19 @@ class MambaSubStateWireLayout(msgspec.Struct, frozen=True):
     page."""
 
 
+def is_single_state_mamba_layout(
+    layout: "tuple[MambaSubStateWireLayout, MambaSubStateWireLayout]",
+) -> bool:
+    """Whether a ``(conv, ssm)`` layout describes a single-state Mamba group.
+
+    Some recurrent layers keep only a ``conv_state`` (e.g. Qwen4's PLE short
+    conv). They are carried as ``(conv, empty ssm)``: the ssm sub-state is
+    zero bytes long. The KVWeave codec quantizes the conv state alone and
+    stores the ssm side as an empty raw payload.
+    """
+    return layout[1].byte_length == 0
+
+
 class EngineGroupInfo(msgspec.Struct, frozen=True):
     """One LMCache KV group: layers of one engine group that share a copy kernel.
 
