@@ -583,12 +583,7 @@ def _resolve_per_layer_cache_categories(
     """
     per_layer_cache_category = ["unknown"] * num_layers
     for group in vllm_groups:
-        spec = getattr(group, "kv_cache_spec", None)
-        if spec is None:
-            continue
-        per_layer_specs = getattr(spec, "kv_cache_specs", None)
-        for name in group.layer_names:
-            layer_spec = per_layer_specs[name] if per_layer_specs else spec
+        for name, layer_spec in group_layer_specs(group).items():
             per_layer_cache_category[layer_to_idx[name]] = _cache_spec_category(
                 layer_spec
             )
@@ -616,12 +611,7 @@ def _resolve_per_layer_mamba_real_layouts(
         tuple[MambaSubStateWireLayout, MambaSubStateWireLayout] | None
     ] = [None] * num_layers
     for group in vllm_groups:
-        spec = getattr(group, "kv_cache_spec", None)
-        if spec is None:
-            continue
-        per_layer_specs = getattr(spec, "kv_cache_specs", None)
-        for name in group.layer_names:
-            layer_spec = per_layer_specs[name] if per_layer_specs else spec
+        for name, layer_spec in group_layer_specs(group).items():
             if _cache_spec_category(layer_spec) == "mamba":
                 per_layer_mamba_real_layout[layer_to_idx[name]] = (
                     _mamba_real_layout_wire(layer_spec)
