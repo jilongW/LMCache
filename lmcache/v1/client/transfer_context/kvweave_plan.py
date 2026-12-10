@@ -351,6 +351,14 @@ def _decide_group_quantization(
     if category == "attention":
         if not kvweave_config.full_attention_quant_enabled:
             return False, None, None
+        if (
+            not kvweave_config.indexer_quant_enabled
+            and group_info is not None
+            and group_info.is_indexer
+        ):
+            # The indexer selects top-k blocks from these keys, so keep them
+            # exact unless LMCACHE_MP_KVWEAVE_INDEXER_QUANT_ENABLED is set.
+            return False, None, None
         if dtype == torch.uint8 and not (
             codec.supports_fp8_attention()
             and attention_plane_layout == AttentionPlaneLayout.FUSED_KV
@@ -413,6 +421,10 @@ def _decide_group_quantization(
             return False, None, None
         try:
             mamba_options = kvweave_config.mamba_options
+            if is_single_state_mamba_layout(mamba_layout):
+                mamba_options = _single_state_mamba_options(
+                    cast(EngineGroupInfo, group_info), mamba_options
+                )
             _validate_mamba_conv_split(cast(EngineGroupInfo, group_info), mamba_options)
             quant_size = KVWeaveCodec.estimate_mamba_serialized_size(
                 raw_layout_desc,
@@ -421,10 +433,6 @@ def _decide_group_quantization(
                 scaling_methods=(
                     mamba_options.conv_scaling_method,
                     mamba_options.ssm_scaling_method,
-            if is_single_state_mamba_layout(mamba_layout):
-                mamba_options = _single_state_mamba_options(
-                    cast(EngineGroupInfo, group_info), mamba_options
-                )
                 ),
                 qbits=(mamba_options.conv_qbit, mamba_options.ssm_qbit),
                 conv_qkv_split=mamba_options.conv_qkv_split,

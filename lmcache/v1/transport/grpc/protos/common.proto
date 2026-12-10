@@ -81,4 +81,5 @@ message EngineGroupInfo {
   int64 dcp_shards = 8;
   string cache_category = 9;
   MambaRealLayout mamba_real_layout = 10;
+  bool is_indexer = 11;
 }

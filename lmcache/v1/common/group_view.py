@@ -147,6 +147,13 @@ class EngineGroupInfo(msgspec.Struct, frozen=True):
     precision, but reading garbage).
     """
 
+    is_indexer: bool = False
+    """The layers of this group hold sparse-attention indexer keys (vLLM's
+    ``cache_role == "indexer"``), from which the engine picks its top-k blocks.
+    Quantizing them can swap blocks near the cut-off, so KVWeave leaves them
+    raw unless ``LMCACHE_MP_KVWEAVE_INDEXER_QUANT_ENABLED`` is set. Defaulted
+    field: wire-compatible."""
+
 
 def num_engine_groups(groups: Sequence[EngineGroupInfo]) -> int:
     """Return the number of engine groups (block-id lists per transfer request).

@@ -67,6 +67,7 @@ class MLAAttentionSpec(AttentionSpec):
     ``max_tp_shards == 1`` declares it replicated on every TP rank."""
 
     max_tp_shards: "int | None" = None
+    cache_role: "str | None" = None
 
 
 @dataclass
@@ -395,6 +396,25 @@ def test_conversion_mamba_layout_none_for_unsupported_substate_count():
         _same_shape_caches(["layer.0"]),
     )
     assert infos[0].mamba_real_layout is None
+
+
+def test_conversion_marks_indexer_group_from_cache_role():
+    """A spec whose ``cache_role`` is ``indexer`` marks its group
+    ``is_indexer``; an ordinary key-only group does not."""
+    caches = _same_shape_caches(["layer.0", "layer.1"])
+    infos = create_engine_group_infos_from_vllm(
+        MockKVCacheConfig(
+            kv_cache_groups=[
+                MockKVCacheGroup(
+                    ["layer.0"], MLAAttentionSpec(block_size=16, cache_role="indexer")
+                ),
+                MockKVCacheGroup(["layer.1"], MLAAttentionSpec(block_size=16)),
+            ]
+        ),
+        caches,
+    )
+    by_layer = {info.layer_indices: info.is_indexer for info in infos}
+    assert by_layer == {(0,): True, (1,): False}
 
 
 def test_conversion_uniform_type_specs_resolve_per_layer():

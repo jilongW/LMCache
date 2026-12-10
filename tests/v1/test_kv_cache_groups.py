@@ -322,3 +322,18 @@ def test_common_group_view_and_attn_window_load_no_endpoint_modules():
         """
     )
     subprocess.run([sys.executable, "-c", script], check=True)
+
+
+def test_engine_group_info_fields_all_exist_in_grpc_proto():
+    """The gRPC codec maps ``EngineGroupInfo`` to its proto field by field, so
+    a msgspec field without a proto field would not reach the server."""
+    # Third Party
+    import msgspec
+
+    # First Party
+    from lmcache.v1.common.group_view import EngineGroupInfo
+    from lmcache.v1.transport.grpc._proto_gen import common_pb2
+
+    proto_fields = set(common_pb2.EngineGroupInfo.DESCRIPTOR.fields_by_name)
+    struct_fields = {f.name for f in msgspec.structs.fields(EngineGroupInfo)}
+    assert struct_fields <= proto_fields, struct_fields - proto_fields

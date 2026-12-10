@@ -618,6 +618,43 @@ def _resolve_per_layer_cache_categories(
     return per_layer_cache_category
 
 
+def _is_indexer_spec(layer_spec: Any) -> bool:
+    """Whether a layer's spec marks a sparse-attention indexer key cache.
+
+    Args:
+        layer_spec: One layer's vLLM KV cache spec.
+
+    Returns:
+        True when its ``cache_role`` is vLLM's ``SparseCacheRole.INDEXER``
+        (a ``StrEnum`` whose value is ``"indexer"``; compared by value so this
+        module stays vLLM-import-free).
+    """
+    return str(getattr(layer_spec, "cache_role", None)) == "indexer"
+
+
+def _resolve_per_layer_indexer(
+    vllm_groups: Sequence[Any],
+    layer_to_idx: Mapping[str, int],
+    num_layers: int,
+) -> list[bool]:
+    """Resolve whether each registered KV tensor is an indexer key cache.
+
+    Args:
+        vllm_groups: vLLM KV cache groups.
+        layer_to_idx: Layer name to registered tensor index mapping.
+        num_layers: Number of registered KV tensors.
+
+    Returns:
+        A list of length ``num_layers``, ``True`` for indexer layers.
+    """
+    per_layer_indexer = [False] * num_layers
+    for group in vllm_groups:
+        for name, layer_spec in group_layer_specs(group).items():
+            if _is_indexer_spec(layer_spec):
+                per_layer_indexer[layer_to_idx[name]] = True
+    return per_layer_indexer
+
+
 def _resolve_per_layer_mamba_real_layouts(
     vllm_groups: Sequence[Any],
     layer_to_idx: Mapping[str, int],
@@ -848,6 +885,7 @@ def create_engine_group_infos_from_vllm(
     per_layer_recurrent = [False] * num_layers
     per_layer_tp_replicated = [False] * num_layers
     per_layer_cache_category = ["unknown"] * num_layers
+    per_layer_indexer = [False] * num_layers
     per_layer_mamba_real_layout: list[
         tuple[MambaSubStateWireLayout, MambaSubStateWireLayout] | None
     ] = [None] * num_layers
@@ -875,6 +913,9 @@ def create_engine_group_infos_from_vllm(
             vllm_groups, layer_to_idx, num_layers
         )
         per_layer_cache_category = _resolve_per_layer_cache_categories(
+            vllm_groups, layer_to_idx, num_layers
+        )
+        per_layer_indexer = _resolve_per_layer_indexer(
             vllm_groups, layer_to_idx, num_layers
         )
         per_layer_mamba_real_layout = _resolve_per_layer_mamba_real_layouts(
@@ -938,6 +979,9 @@ def create_engine_group_infos_from_vllm(
                 mamba_real_layout=_merge_layer_mamba_real_layouts(
                     per_layer_mamba_real_layout, indices
                 ),
+                # vLLM groups layers by spec, so a group is uniform; ``any``
+                # keeps a hypothetical mixed group exact (unquantized).
+                is_indexer=any(per_layer_indexer[idx] for idx in indices),
                 tp_replicas=kv_tp_size if replicated else 1,
                 # DCP splits a replicated group's tokens across its replicas.
                 dcp_shards=dcp_size if replicated else 1,

@@ -381,6 +381,11 @@ class KVWeaveRuntimeConfig:
     full_attention_quant_enabled: bool = True
     split_attention_quant_enabled: bool = True
     fused_attention_quant_enabled: bool = True
+    indexer_quant_enabled: bool = False
+    """Quantize compressed-key (indexer) attention groups. Off by default: the
+    indexer picks the top-k blocks from these keys, so approximation can swap
+    blocks near the cut-off. Set ``LMCACHE_MP_KVWEAVE_INDEXER_QUANT_ENABLED=1``
+    to quantize them."""
     attention_codec_kwargs: dict[str, Any] = field(default_factory=dict)
     mamba_options: MambaCodecOptions = field(
         default_factory=lambda: MambaCodecOptions(
@@ -436,6 +441,9 @@ class KVWeaveRuntimeConfig:
             ),
             fused_attention_quant_enabled=_env_flag(
                 "LMCACHE_MP_KVWEAVE_FUSED_ATTENTION_QUANT_ENABLED", True
+            ),
+            indexer_quant_enabled=_env_flag(
+                "LMCACHE_MP_KVWEAVE_INDEXER_QUANT_ENABLED", False
             ),
             attention_codec_kwargs={
                 "quantize": True,

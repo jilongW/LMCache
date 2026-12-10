@@ -23,6 +23,7 @@ from lmcache.v1.distributed.serde.kvweave.kvweave_serde import KVWeaveCodec
 
 SPLIT_FORMAT = EngineKVFormat.NL_X_TWO_NB_BS_NH_HS
 MLA_FORMAT = EngineKVFormat.NL_X_NB_BS_HS
+FUSED_FORMAT = EngineKVFormat.NL_X_NB_BS_NH_CS
 BLOCK = 16
 # A split-K/V chunk [2 planes, layers, tokens, hidden]; compressible well below raw.
 SPLIT_SHAPE = torch.Size([2, 4, 256, 512])
@@ -189,3 +190,67 @@ def test_geometry_uses_the_first_group_of_each_kind():
         512,
         96,
     )
+
+
+# An indexer key chunk: 4 slots per 16-token block (compression ratio 4).
+COMPRESSED_SHAPE = torch.Size([4, 64, 128])
+
+
+def _indexer_info() -> EngineGroupInfo:
+    return EngineGroupInfo(
+        engine_group_id=0,
+        layer_indices=(0, 1, 2, 3),
+        tokens_per_block=BLOCK,
+        cache_category="attention",
+        is_indexer=True,
+    )
+
+
+def _indexer_plan(cfg, codec):
+    return build_group_transfer_plan(
+        group_info=_indexer_info(),
+        layer_indices=(0, 1, 2, 3),
+        blocks_per_chunk=COMPRESSED_SHAPE[-2] // (BLOCK // 4),
+        chunk_shape=COMPRESSED_SHAPE,
+        dtype=torch.bfloat16,
+        engine_kv_format=FUSED_FORMAT,
+        block_size=BLOCK,
+        kvweave_config=cfg,
+        codec=codec,
+    )
+
+
+def test_indexer_group_is_not_quantized_by_default(quant_on):
+    cfg, codec = quant_on
+    assert cfg.indexer_quant_enabled is False
+    assert not _indexer_plan(cfg, codec).quantized
+
+
+def test_indexer_group_is_quantized_when_switch_on(quant_on, monkeypatch):
+    monkeypatch.setenv("LMCACHE_MP_KVWEAVE_INDEXER_QUANT_ENABLED", "1")
+    cfg = KVWeaveRuntimeConfig.from_env(1)
+    assert cfg.indexer_quant_enabled is True
+    assert _indexer_plan(cfg, KVWeaveCodec(cfg.attention_codec_kwargs)).quantized
+
+
+def test_compressed_but_unmarked_group_is_still_quantized(quant_on):
+    """Only the explicit ``is_indexer`` marker exempts a group, not its shape."""
+    cfg, codec = quant_on
+    plan = build_group_transfer_plan(
+        group_info=_attention_info(),
+        layer_indices=(0, 1, 2, 3),
+        blocks_per_chunk=COMPRESSED_SHAPE[-2] // (BLOCK // 4),
+        chunk_shape=COMPRESSED_SHAPE,
+        dtype=torch.bfloat16,
+        engine_kv_format=FUSED_FORMAT,
+        block_size=BLOCK,
+        kvweave_config=cfg,
+        codec=codec,
+    )
+    assert plan.quantized
+
+
+def test_ordinary_attention_group_ignores_indexer_switch(quant_on):
+    cfg, codec = quant_on
+    assert cfg.indexer_quant_enabled is False
+    assert _plan(cfg, codec, info=_attention_info()).quantized
