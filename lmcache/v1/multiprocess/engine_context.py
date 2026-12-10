@@ -67,7 +67,10 @@ def _engine_driven_scratch_size_bytes(l1_size: int, shm_name: str) -> int:
         return 0
     raw = os.environ.get(_SCRATCH_GB_ENV)
     if raw is None:
-        master_on = os.environ.get(_KVWEAVE_MASTER_ENV, "").strip().lower() in {
+        # KVWeave quantization is on unless the master switch is set to a
+        # falsy value, matching ``KVWeaveRuntimeConfig.from_env``.
+        master_raw = os.environ.get(_KVWEAVE_MASTER_ENV)
+        master_on = master_raw is None or master_raw.strip().lower() in {
             "1",
             "true",
             "yes",

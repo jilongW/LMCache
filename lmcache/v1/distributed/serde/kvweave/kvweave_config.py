@@ -396,7 +396,8 @@ class KVWeaveRuntimeConfig:
     def from_env(cls, num_groups: int) -> "KVWeaveRuntimeConfig":
         """Resolve the full L1 KVWeave runtime configuration from the environment.
 
-        ``enabled`` (``LMCACHE_MP_L1_KVWEAVE_QUANT``) is the overall switch;
+        ``enabled`` (``LMCACHE_MP_L1_KVWEAVE_QUANT``, default ``true``: set it
+        to ``0`` to turn quantization off) is the overall switch;
         ``linear_quant_enabled`` (``LMCACHE_MP_KVWEAVE_LINEAR_QUANT_ENABLED``,
         default ``true``) independently gates Mamba/linear groups under it,
         and ``full_attention_quant_enabled``
@@ -414,7 +415,7 @@ class KVWeaveRuntimeConfig:
                 encode kernel's OpenMP thread count when there are few
                 groups to pipeline across.
         """
-        enabled = _env_flag("LMCACHE_MP_L1_KVWEAVE_QUANT", False)
+        enabled = _env_flag("LMCACHE_MP_L1_KVWEAVE_QUANT", True)
         precond_path = os.environ.get("LMCACHE_MP_KVWEAVE_PRECOND_PATH") or None
         text_config = _load_model_text_config(
             required=enabled and precond_path is not None

@@ -4,7 +4,7 @@
 A group's path is decided in three ordered levels, each only consulted when the
 previous one allows it:
 
-1. **Master switch** (``LMCACHE_MP_L1_KVWEAVE_QUANT``). Off: every group, of
+1. **Master switch** (``LMCACHE_MP_L1_KVWEAVE_QUANT``, default on). Off: every group, of
    any type, takes the baseline direct gather/scatter -- the code as it was
    before KVWeave existed.
 2. **Quantization device** (``LMCACHE_MP_KVWEAVE_QUANT_DEVICE``). XPU and CPU

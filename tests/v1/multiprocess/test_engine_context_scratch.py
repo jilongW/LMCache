@@ -32,10 +32,17 @@ def _shm_free(monkeypatch, free_bytes: int) -> None:
     )
 
 
-def test_no_scratch_by_default(monkeypatch):
-    """Without KVWeave a deployment keeps exactly the upstream SHM pool."""
+def test_no_scratch_when_kvweave_disabled(monkeypatch):
+    """With KVWeave switched off a deployment keeps exactly the upstream SHM pool."""
     _shm_free(monkeypatch, 100 * GIB)
+    monkeypatch.setenv("LMCACHE_MP_L1_KVWEAVE_QUANT", "0")
     assert _engine_driven_scratch_size_bytes(5 * GIB, "lmcache_l1_pool_x") == 0
+
+
+def test_default_scratch_when_master_switch_unset(monkeypatch):
+    """KVWeave is on by default, so an unset master switch reserves scratch."""
+    _shm_free(monkeypatch, 100 * GIB)
+    assert _engine_driven_scratch_size_bytes(5 * GIB, "lmcache_l1_pool_x") == 5 * GIB
 
 
 def test_master_switch_enables_default_scratch(monkeypatch):
@@ -90,6 +97,7 @@ def _storage_config(**memory_kwargs):
 
 def test_pool_info_keeps_upstream_shape_without_scratch(monkeypatch):
     _shm_free(monkeypatch, 100 * GIB)
+    monkeypatch.setenv("LMCACHE_MP_L1_KVWEAVE_QUANT", "0")
     info = MPCacheServerContext._compute_shm_pool_info(
         _storage_config(shm_name="lmcache_l1_pool_t")
     )
